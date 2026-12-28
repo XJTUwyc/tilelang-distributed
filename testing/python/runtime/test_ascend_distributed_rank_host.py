@@ -107,7 +107,16 @@ def group(rank=1):
 
 def kernel(native):
     return aiv_runtime.AivCommKernel(
-        (2,), 2, ("Y", "X"), (1,), native.invoke, (("X", (8,), "float32"), ("Y", (8,), "float32")), frozenset({"X"}), False
+        (2,),
+        2,
+        ("Y", "X"),
+        (1,),
+        native.invoke,
+        (("X", (8,), "float32"), ("Y", (8,), "float32")),
+        frozenset({"X"}),
+        False,
+        mapped_params=(1,),
+        registered_params=(),
     )
 
 
@@ -163,7 +172,7 @@ def test_large_group_tables(native):
     ctx = dist.bind(group=group, commrw=comm)
     peers = tuple(base + 64 for base in bases)
     x = dist.bind_window(ctx, Tensor(peers[rank]), peer_ptrs=peers)
-    k = replace(kernel(native), mesh_shape=(size,), protocols=("ub_mem", "ub_ctp"), lanes=2)
+    k = replace(kernel(native), mesh_shape=(size,), protocols=("ub_mem", "ub_ctp"), registered_params=(1,), lanes=2)
     dist.wait(k(x, Tensor(262144), ctx=ctx, stream=11))
     dist.wait(replace(k, mesh_shape=(4, 8))(x, Tensor(262144), ctx=ctx, stream=11))
     with pytest.raises(ValueError, match="number of ranks"):
@@ -224,6 +233,7 @@ def test_hybrid_addresses_and_channel_ownership(native):
         blocks=1,
         protocols=("ub_mem", "ub_ctp"),
         window_params=(0, 1),
+        registered_params=(0,),
         _signals=(0,),
         _remote=frozenset({"X", "Y"}),
         _parameters=(("X", (8,), "float32"), ("Y", (8,), "uint64")),
@@ -295,6 +305,41 @@ def test_framework_example_compiles_for_rank(native, compiler):
         dist.wait(k(x, y, ctx=ctx, stream=9))
     assert native.records[0][:2] == (0, 2)
     assert [(stream, args[:2]) for stream, args in native.submits] == [(9, (4096, 16384))] * 2
+
+
+def test_hybrid_gemm_binds_only_the_resources_each_parameter_uses(native, compiler):
+    from examples.ascend.distributed_v3.hybrid_gemm import K, M, N, sharded_linear
+
+    k = tilelang.compile(sharded_linear, target="ascend", execution_backend="tvm_ffi")
+    comm = dist.CommRW(arena=Tensor(0x10000, "uint8", (65536,)), peer_ptrs=(0x20000, 0x10000), handles=(44, 0))
+    ctx = dist.bind(group=group(), commrw=comm)
+    # X is mapped outside the arena. Neither the remote destination nor its
+    # notification needs a per-view mapping for CommRW.
+    x = dist.bind_window(ctx, Tensor(0x30000, shape=(M, K)), peer_ptrs=(0x90000, 0x30000))
+    w, peer_x = Tensor(0x40000, shape=(N, K)), Tensor(0x50000, shape=(M, K))
+    send = dist.bind_window(ctx, Tensor(0x11000, shape=(M, N)))
+    y = dist.bind_window(ctx, Tensor(0x14000, shape=(2 * M, N)))
+    ready = dist.bind_window(ctx, Tensor(0x10000, "uint64", (1,)), signal=True)
+
+    unmapped = dist.bind_window(ctx, Tensor(0x18000, shape=(M, K)))
+    with pytest.raises(ValueError, match="X: .*peer_ptrs"):
+        k(unmapped, w, peer_x, send, y, ready, ctx=ctx, stream=3)
+    outside_send = dist.bind_window(ctx, Tensor(0x60000, shape=(M, N)), peer_ptrs=(0x70000, 0x60000))
+    outside_y = dist.bind_window(ctx, Tensor(0x80000, shape=(2 * M, N)), peer_ptrs=(0xA0000, 0x80000))
+    with pytest.raises(ValueError, match="Send: .*registered arena"):
+        k(x, w, peer_x, outside_send, y, ready, ctx=ctx, stream=3)
+    with pytest.raises(ValueError, match="Y: .*registered arena"):
+        k(x, w, peer_x, send, outside_y, ready, ctx=ctx, stream=3)
+    assert not native.submits
+
+    dist.wait(k(x, w, peer_x, send, y, ready, ctx=ctx, stream=3))
+    (record,) = native.records
+    # Device parameter order can differ from the host signature.
+    rows = {name: record[-1][2 * i : 2 * i + 2] for i, name in enumerate(k.artifact.communication.device_params)}
+    assert rows["X"] == (0x90000, 0)
+    assert rows["Send"] == (0, 0)
+    assert rows["Y"] == (0x20000, 0)
+    assert rows["Ready"] == (0x20000, 1)
 
 
 def test_ctp_uses_registered_arena_and_current_torch_stream(native, compiler, monkeypatch):
@@ -501,6 +546,13 @@ def test_mixed_rank_borrows_window_and_collective_groups(native, monkeypatch):
     xw = dist.bind_window(ctx, x, peer_ptrs=(8192, 1024))
     iw = dist.bind_window(ctx, inbox)
     source = k.artifact.communication
+    # x is both a mapped pull source and a registered read source.
+    with pytest.raises(ValueError, match="x: .*peer_ptrs"):
+        k(dist.bind_window(ctx, x), iw, y, ctx=ctx, stream=42)
+    outside = dist.bind_window(ctx, Tensor(8192, shape=SHAPE), peer_ptrs=(16384, 8192))
+    with pytest.raises(ValueError, match="x: .*registered arena"):
+        k(outside, iw, y, ctx=ctx, stream=42)
+    assert not native.submit.called
     ordered = tuple({"x": x, "inbox": inbox, "y": y}[name] for name in source.device_params)
     dist.wait(k(xw, iw, y, ctx=ctx, stream=42))
     collective.prepare.assert_called_once_with(source, ordered, sequence=0, stream=42)

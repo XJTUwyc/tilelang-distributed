@@ -26,6 +26,9 @@ class DistributedSource:
     # Device parameter order, NOT the DSL/host function argument order.
     device_params: tuple[str, ...]
     window_params: tuple[int, ...]
+    # A window can require both a UB_MEM view mapping and CommRW registration.
+    mapped_params: tuple[int, ...]
+    registered_params: tuple[int, ...]
     backend: str
     target_arch: str
     blocks: int = 1
@@ -127,7 +130,7 @@ def lower_distributed(
             kernel, owner = prepare_mc2_owner(kernel)
         # The trailing launch record is internal, outside both user parameter tables.
         arguments = kernel.params[:-1]
-        window_params, remote_params = set(), set()
+        mapped_params, registered_params, remote_params = set(), set(), set()
         signals, zeros = set(), set()
         mc2_tasks = ()
         aiv_ops = set()
@@ -144,13 +147,19 @@ def lower_distributed(
             name = _name(node)
             if name.startswith("mc2_") and not mc2:
                 raise ValueError("MC2 operations require an explicit MC2 backend")
-            if name == "remote":
-                remote_params.add(param_index(node.args[0]))
             if name.startswith("v3_"):
                 aiv_ops.add(name)
-                # MC2 arguments have their own GM table. Register only the
-                # windows used by AIV, even when an operand serves both.
-                window_params.update(param_index(arg) for arg in node.args if _name(arg) == "region")
+                # The enclosing AIV operation selects the address space. MC2
+                # has its own GM table and adds no AIV window requirements.
+                required = mapped_params if name == "v3_pull" else registered_params
+                for arg in node.args:
+                    kind = _name(arg)
+                    if kind == "remote":
+                        index = param_index(arg.args[0])
+                        remote_params.add(index)
+                        required.add(index)
+                    elif kind == "region":
+                        required.add(param_index(arg))
             if name in {"v3_wait", "v3_read_signal"}:
                 signals.add(param_index(node.args[0]))
             elif name == "v3_write_notify":
@@ -159,7 +168,6 @@ def lower_distributed(
                 zeros.add(param_index(node.args[2].args[0]))
 
         tirx.stmt_functor.post_order_visit(kernel.body, visit)
-        window_params.update(remote_params)
         if signals & zeros:
             raise ValueError("Signal epochs must be nonzero")
         protocols, aiv_plan, lanes = (), (), 1
@@ -211,7 +219,9 @@ def lower_distributed(
         source=kernel_source,
         symbol=str(kernel.attrs["global_symbol"]),
         device_params=tuple(param.name for param in arguments),
-        window_params=tuple(sorted(window_params)),
+        window_params=tuple(sorted(mapped_params | registered_params)),
+        mapped_params=tuple(sorted(mapped_params)),
+        registered_params=tuple(sorted(registered_params)),
         backend=backend,
         target_arch=target_arch,
         blocks=blocks,

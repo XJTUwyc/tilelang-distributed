@@ -148,6 +148,8 @@ def test_mc2_with_both_aiv_protocols(backend):
     assert a.protocols == ("ub_mem", "ub_ctp") and a.lanes == 2
     assert a.aiv_plan == ("pull", "read", "drain") and a.plan == ("mc2_all_reduce",)
     assert {a.device_params[i] for i in a.window_params} == {"x", "inbox"}
+    assert a.mapped_params == (a.device_params.index("x"),)
+    assert a.registered_params == a.window_params
     assert set(a.device_params) == {"x", "inbox", "y"}
     preamble = a.source.split("#include <tl_templates/ascend/distributed_mc2.h>")[0]
     assert "#define TL_V3_CTP_LANES 2" in preamble

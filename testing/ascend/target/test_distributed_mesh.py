@@ -56,6 +56,8 @@ def test_real_mesh_jit(backend, monkeypatch, tmp_path):
     assert "tl_dist_record" in kernel.adapter.get_host_source()
     assert len(kernel.params) == 2
     dist_source = kernel.artifact.communication
+    assert dist_source.mapped_params == dist_source.window_params
+    assert dist_source.registered_params == ()
     assert dist_source.mesh_shape == (2, 2) and dist_source.lanes == 1
     assert kernel.get_kernel_source() == dist_source.source
 

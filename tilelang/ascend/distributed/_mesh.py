@@ -408,8 +408,9 @@ class _OwnedCommRuntime:
                 raise ValueError("Aliased arguments are not supported by the standalone launcher")
             size = len(self.devices)
             order = tuple(bindings[name] for name in kernel.device_params)
-            if "ub_ctp" in kernel.protocols and any(order[i]._offset is None for i in kernel.window_params):
-                raise ValueError("CTP communication regions require registered windows")
+            for i in kernel.registered_params:
+                if order[i]._offset is None:
+                    raise ValueError(f"{kernel.device_params[i]}: CommRW requires a registered window from dist.alloc_window")
             if any(not order[i]._signal for i in kernel._signals):
                 raise ValueError("Window waits, samples and notifications require dist.alloc_window(..., signal=True)")
             if any(order[i]._signal for i in kernel._zeros):

@@ -249,8 +249,7 @@ class _BoundCommRuntime:
             return window
 
     def _arguments(self, kernel, args):
-        ctp = "ub_ctp" in kernel.protocols
-        if ctp and _view(self._commrw.arena, self.device, arena=True) != self._arena:
+        if "ub_ctp" in kernel.protocols and _view(self._commrw.arena, self.device, arena=True) != self._arena:
             raise ValueError("CommRW arena changed after binding")
         bindings, spans = {}, []
         for (name, shape, dtype), arg in zip(kernel._parameters, args):
@@ -276,15 +275,15 @@ class _BoundCommRuntime:
             ptr, nbytes, window, _ = bindings[name]
             if i not in kernel.window_params:
                 continue
-            if ctp and (window is None or not self._in_arena(ptr, nbytes)):
+            if i in kernel.registered_params and (window is None or not self._in_arena(ptr, nbytes)):
                 raise ValueError(f"{name}: CommRW requires a bound view in its registered arena")
             signal = window is not None and window._signal
             if (i in kernel._signals and not signal) or (i in kernel._zeros and signal):
                 raise ValueError(f"{name}: incorrect signal binding")
             peers = ()
             if name in kernel._remote:
-                if window is None or ("ub_mem" in kernel.protocols and not window._peers):
-                    raise ValueError(f"{name}: remote access requires a bound window with peer_ptrs")
+                if window is None or (i in kernel.mapped_params and not window._peers):
+                    raise ValueError(f"{name}: UB_MEM requires a bound window with peer_ptrs")
                 # CTP uses its own base table plus the local view offset.
                 peers = window._peers or self._bases
             regions.append((i, ptr, nbytes, peers, signal))

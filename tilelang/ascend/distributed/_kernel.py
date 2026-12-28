@@ -26,6 +26,8 @@ class AivCommKernel:
     _parameters: tuple
     _remote: frozenset[str]
     _mixed: bool
+    mapped_params: tuple[int, ...]
+    registered_params: tuple[int, ...]
     protocols: tuple[str, ...] = ("ub_mem",)
     _signals: tuple = ()
     _zeros: tuple = ()
@@ -104,6 +106,8 @@ def build_distributed_kernel(func, source, invoke=None):
         blocks=source.blocks,
         device_params=order,
         window_params=source.window_params,
+        mapped_params=source.mapped_params,
+        registered_params=source.registered_params,
         _parameters=tuple(specs),
         _remote=remote,
         _mixed=source.mixed,

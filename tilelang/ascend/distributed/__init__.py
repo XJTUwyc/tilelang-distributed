@@ -94,7 +94,9 @@ def bind_window(ctx, tensor, *, peer_ptrs=None, owner=None, signal=False):
     """Borrow a contiguous view without copying, registering or clearing it.
 
     peer_ptrs are the addresses of that exact view mapped into this rank,
-    in group order. CTP-only views can derive addresses from the bound arena.
+    in group order. Only UB_MEM pull sources require these pointers.
+    Both endpoints of a CommRW transfer must lie in the registered arena.
+    A view used by both paths must meet both requirements.
     Pass owner to retain a framework allocation whose views do not own storage.
     Set signal=True for a 64-byte aligned uint64 view in the CommRW arena.
     The caller initializes the counters. Binding preserves their current values.

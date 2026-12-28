@@ -32,6 +32,8 @@ def exchange(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: 
 def test_remote_copy():
     dist_source = export_source(pull, backend="aiv_comm")
     assert dist_source.plan == ("pull",)
+    assert dist_source.mapped_params == dist_source.remote_params == dist_source.window_params
+    assert dist_source.registered_params == ()
     assert ".Pull(" in dist_source.source and ".Get(" not in dist_source.source
 
 
@@ -39,6 +41,8 @@ def test_commrw():
     dist_source = export_source(exchange, backend="aiv_comm")
     assert dist_source.plan == ("write", "write", "commit", "drain", "read", "drain")
     assert dist_source.protocols == ("ub_ctp",)
+    assert dist_source.mapped_params == ()
+    assert dist_source.registered_params == dist_source.window_params == (0, 1, 2)
     assert dist_source.source.count(".Commit(") == 1
     transfers = [line.strip() for line in dist_source.source.splitlines() if ".Write(" in line or ".Read(" in line]
     assert [line.rsplit(", ", 1)[-1] for line in transfers] == ["0);", "2);", "1);"]
@@ -91,6 +95,11 @@ def hybrid(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: T.
 def test_hybrid():
     dist_source = export_source(hybrid, backend="aiv_comm")
     assert dist_source.protocols == ("ub_mem", "ub_ctp")
+    index = dist_source.device_params.index
+    assert dist_source.mapped_params == (index("X"),)
+    assert dist_source.registered_params == tuple(sorted(index(name) for name in ("Y", "Z", "Flag")))
+    assert dist_source.remote_params == tuple(sorted(index(name) for name in ("X", "Z", "Flag")))
+    assert dist_source.window_params == (0, 1, 2, 3)
     assert dist_source.signal_params == (dist_source.device_params.index("Flag"),)
     assert ".WriteNotify(" in dist_source.source and "tl_commrw::wait_flag(" in dist_source.source
 
@@ -104,7 +113,8 @@ def test_window_wait_only():
     a = export_source(wait_only)
     assert a.plan == ("wait_until",)
     assert a.protocols == ("ub_ctp",)
-    assert a.window_params == a.signal_params == (0,)
+    assert a.window_params == a.signal_params == a.registered_params == (0,)
+    assert a.mapped_params == a.remote_params == ()
     assert a.source.index("tl_commrw::wait_flag(") < a.source.index("asc_sync_data_barrier(DSB_DDR)") < a.source.index("PIPE_S, PIPE_MTE2")
 
 
@@ -397,6 +407,19 @@ def test_different_peers_cannot_share_batch():
         export_source(wrong, backend="aiv_comm")
 
 
+def test_scalar_write_only_registers_remote_target():
+    @T.prim_func
+    def write_value(x: T.Tensor((8,), "int32"), control: T.Tensor((1,), "uint64")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            ch = T.channel(1 - rank, protocol="ub_ctp")
+            T.write(ch, x[0], T.remote(control[0], peer=1 - rank))
+            T.drain(ch)
+
+    a = export_source(write_value)
+    assert a.registered_params == a.remote_params == a.window_params == (a.device_params.index("control"),)
+    assert a.mapped_params == a.signal_params == ()
+
+
 def test_write_value_and_region_are_distinct():
     @T.prim_func
     def kernel(x: T.Tensor((8,), "int32"), y: T.Tensor((8,), "int32"), control: T.Tensor((1,), "uint64")):
@@ -414,6 +437,7 @@ def test_write_value_and_region_are_distinct():
     assert a.source.count(".Write(") == 1 and a.source.count(".WriteValue(") == 2
     assert "checked_control_value" in a.source
     assert a.zero_params == (a.device_params.index("control"),)
+    assert a.registered_params == (0, 1, 2)
     assert a.plan == ("write", "drain") * 3
 
 
@@ -549,10 +573,7 @@ def _device_test(func, devices):
 
     kernel, ctx = _jit_mesh(func, devices)
     try:
-        args = [
-            dist.alloc_window(p.shape, str(p.dtype), ctx=ctx, signal=func is hybrid and i == 3)
-            for i, p in enumerate(kernel.params)
-        ]
+        args = [dist.alloc_window(p.shape, str(p.dtype), ctx=ctx, signal=func is hybrid and i == 3) for i, p in enumerate(kernel.params)]
         for i in range(4):
             x = np.arange(512, dtype=np.float32).reshape(2, *args[0].shape) + i * 2000
             for rank in range(2):

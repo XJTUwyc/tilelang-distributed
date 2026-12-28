@@ -55,8 +55,22 @@ result = y + 1
 - Each peer address must already be accessible from this NPU. Exchanging process-local pointers does not create a mapping. For a subview, add its byte offset to every mapped allocation base. The entry at `group.rank()` must equal `x.data_ptr()`. Keep the allocation owner alive and the addresses stable. Rebind after moving storage.
 - The current Torch NPU stream is resolved at each submission. A framework can provide `current_stream=callback` at bind time or pass `stream=stream` to an individual launch. Order dependencies between streams explicitly. There is no implicit group barrier.
 - `dist.wait(work)` waits only for this rank's launch. The example uses framework barriers to establish input readiness and reader completion. Protect inputs from reuse until all remote readers finish. At teardown call `dist.finalize(ctx=ctx)` on the bound device. This leaves framework streams, groups and allocations intact.
-- For UB_CTP, pass `commrw=dist.CommRW(arena=arena, peer_ptrs=bases, handles=handles)` to `bind`. The framework supplies an existing registered arena, per-rank CTP bases and exclusive device channel handles in group order, with zero for the local handle. Bind communication views at matching offsets in the arena. Use `dist.bind_window(ctx, data)` for data and `dist.bind_window(ctx, signal, signal=True)` for 64-byte aligned uint64 signal slots. Initialize the counters before first use. Binding does not clear them. In hybrid kernels supply the UB_MEM addresses for each remote view too. Finish outstanding CTP work before switching streams.
+- For UB_CTP, pass `commrw=dist.CommRW(arena=arena, peer_ptrs=bases, handles=handles)` to `bind`. The framework supplies an existing registered arena, per-rank CTP bases and exclusive device channel handles in group order, with zero for the local handle. Bind communication views at matching offsets in the arena. Use `dist.bind_window(ctx, data)` for data and `dist.bind_window(ctx, signal, signal=True)` for 64-byte aligned uint64 signal slots. Initialize the counters before first use. Binding does not clear them. Finish outstanding CTP work before switching streams.
 - The EP2 decode benchmark uses a separate JIT byte-offset mapping. The framework example demonstrates typed window bindings without changing that benchmark.
+
+### Bind views in a mixed-protocol kernel
+
+`kernel.artifact.communication` records the protocols and lanes required by the whole kernel. Its `mapped_params` and `registered_params` index `device_params` in device order. A UB_MEM pull source needs view-level `peer_ptrs`. CommRW endpoints need views in the registered arena. A parameter used by both paths needs both, even if the operations access different slices.
+
+For example, [hybrid_gemm](hybrid_gemm.py) pulls `X` and sends `Send` to the peer's `Y` with a notification in `Ready`. The framework can keep `X` outside the CommRW arena. The remote addresses of `Y` and `Ready` come from the arena bases in `rw` and the views' offsets.
+
+```python
+ctx = dist.bind(group=group, commrw=rw)
+xw = dist.bind_window(ctx, x, peer_ptrs=x_peer_ptrs)
+sw = dist.bind_window(ctx, send)
+yw = dist.bind_window(ctx, y)
+ready_w = dist.bind_window(ctx, ready, signal=True)
+```
 
 ## Run the standalone examples
 

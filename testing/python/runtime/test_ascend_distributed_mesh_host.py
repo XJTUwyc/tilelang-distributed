@@ -119,11 +119,13 @@ def kernel(fake):
         (2,),
         28,
         ("out", "source"),
-        (0, 1),
+        (1,),
         fake.invoke,
         (("source", (8,), "int32"), ("out", (8,), "int32")),
         frozenset({"source"}),
         True,
+        mapped_params=(1,),
+        registered_params=(),
     )
 
 
@@ -314,8 +316,8 @@ def test_window_address_and_real_device_parameter_order(live):
     request = k(data, out, ctx=ctx)
     records = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "record"]
     assert records == [
-        ("record", 0, (out._pointers[0], 1056), (32, 32), (0, 0, 0, 2080)),
-        ("record", 1, (out._pointers[1], 2080), (32, 32), (0, 0, 1056, 0)),
+        ("record", 0, (0, 1056), (0, 32), (0, 0, 0, 2080)),
+        ("record", 1, (0, 2080), (0, 32), (0, 0, 1056, 0)),
     ]
     submit = [c for c in fake.calls if isinstance(c, tuple) and c[0] == "submit"]
     assert [(c[1], c[2][:2]) for c in submit] == [(2, (1056, out._pointers[0])), (0, (2080, out._pointers[1]))]
@@ -481,6 +483,18 @@ def test_standalone_ctp_lanes(ctp_mesh):
     assert tables[1][3::2] == tuple(range(100, 164, 2))
     x = dist.alloc_window((8,), "int32", ctx=ctx)
     y = dist.alloc_window((8,), "int32", ctx=ctx)
-    spec = replace(kernel(fake), blocks=32, lanes=32, protocols=("ub_ctp",), _mixed=False)
+    spec = replace(
+        kernel(fake),
+        blocks=32,
+        lanes=32,
+        protocols=("ub_ctp",),
+        window_params=(0, 1),
+        mapped_params=(),
+        registered_params=(0, 1),
+        _mixed=False,
+    )
+    local = dist.alloc_local((8,), "int32", ctx=ctx)
+    with pytest.raises(ValueError, match="out: .*registered window"):
+        spec(x, local, ctx=ctx)
     dist.wait(spec(x, y, ctx=ctx))
     assert sum(call[0] == "submit" for call in fake.calls) == 2
