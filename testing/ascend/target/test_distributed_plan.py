@@ -32,12 +32,22 @@ def test_mixed_plan_binds_inbox_once(engine):
     assert not plan.requirements("y").window
 
 
+@pytest.mark.parametrize("name", ["all_gather", "all_reduce", "reduce_scatter", "all_to_all"])
+def test_fixed_collective_roles(name):
+    plan = export_source(mc2_collectives.CASES[name], backend="mc2_ccu").comm_plan
+    (task,) = plan.tasks
+    assert task.resource.domain == "collective"
+    assert task.operands == (Operand(0, "source"), Operand(1, "destination"))
+    assert not task.descriptor.tables
+
+
 def test_table_bindings_follow_device_order():
     source = export_source(mc2_collectives.all_to_all_varlen, backend="mc2_ccu")
     plan = source.comm_plan
     assert plan.protocols == source.window_params == ()
     (task,) = plan.tasks
     assert task.resource.domain == "collective"
+    assert task.operands[:2] == (Operand(0, "source"), Operand(1, "destination"))
     assert [arg.role for arg in task.operands[2:]] == ["send_counts", "send_displs", "recv_counts", "recv_displs"]
     for arg, (slot, offset) in zip(task.operands[2:], task.descriptor.tables, strict=True):
         assert plan.device_order[slot] == arg.param
@@ -50,7 +60,8 @@ def test_window_write_has_no_destination_parameter():
     (task,) = plan.tasks
     assert plan.window_writes == 1 and task.resource.domain == "window"
     assert task.operands[-1] == Operand(None, "receive_window", remote=True)
-    assert [arg.role for arg in task.operands[:-1]] == ["source", "send_offsets", "send_sizes"]
+    assert task.operands[:-1] == (Operand(0, "source"), Operand(1, "send_offsets"), Operand(2, "send_sizes"))
+    assert [(plan.device_order[slot], offset) for slot, offset in task.descriptor.tables] == [(1, 0), (2, 0)]
     assert source.window_params == source.remote_params == ()
     assert not plan.requirements("x").registered
 

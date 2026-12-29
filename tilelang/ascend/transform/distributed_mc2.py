@@ -142,20 +142,12 @@ def describe_mc2_tasks(calls, indices, params, func, *, world, engine, cann_vers
     def scalar(expr):
         return _constant(expr, analyzer)
 
-    def describe(call, operands):
+    def describe(call, spec, operands):
         name, args = _name(call), call.args
         dtype = str(args[0].args[0].type_annotation.element_type.dtype)
         width = tvm.DataType(dtype).bits // 8
         capacities, bounds, tables = [], [], []
-        # Writes use one byte-addressed payload. Other operations have two
-        # element-addressed payloads. Any remaining regions are peer tables.
-        payloads = 1 if name == _WRITE else 2
-        roles = ["source"] if name == _WRITE else ["source", "destination"]
-        if name == _WRITE:
-            roles.extend(("send_offsets", "send_sizes"))
-        elif name == _VARLEN:
-            roles.extend(("send_counts", "send_displs", "recv_counts", "recv_displs"))
-        for i, role in enumerate(roles):
+        for i, role in enumerate(spec.payloads + spec.tables):
             region = args[i]
             if _name(region) != "region":
                 raise ValueError("Expected an MC2 GM region")
@@ -172,7 +164,7 @@ def describe_mc2_tasks(calls, indices, params, func, *, world, engine, cann_vers
                 raise ValueError(f"MC2 region exceeds the GM tensor {base.name}")
             if start is None:
                 bounds.append((offset, limit))
-            if i < payloads:
+            if i < len(spec.payloads):
                 capacities.append(size * width if name == _WRITE else size)
             else:
                 if size != world:
@@ -220,14 +212,11 @@ def describe_mc2_tasks(calls, indices, params, func, *, world, engine, cann_vers
 
     operations = []
     for call in calls:
+        spec = _MC2_PREPARE_OPS[_op_name(call)]
         operands = []
-        task = describe(call, operands)
-        window = task.name == _WRITE
-        if window:
-            # The remote byte offset lives in task.write_args. No destination parameter exists.
-            operands.append(Operand(None, "receive_window", remote=True))
-        resource = Resource("mc2", "window" if window else "collective")
-        operations.append(Operation(task.name, resource, tuple(operands), task))
+        task = describe(call, spec, operands)
+        operands.extend(spec.implicit)
+        operations.append(Operation(task.name, Resource("mc2", spec.domain), tuple(operands), task))
     if engine == "aicpu_ts" and len(operations) > 2:
         raise ValueError("MC2 AICPU supports up to 2 tiling records in one launch")
     if any(op.resource.domain == "window" for op in operations):

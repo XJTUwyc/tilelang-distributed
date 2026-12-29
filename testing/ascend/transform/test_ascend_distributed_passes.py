@@ -3,9 +3,10 @@
 import pytest
 
 import tilelang.ascend.language as T
+from examples.ascend.distributed_v3 import mc2_collectives
 from tilelang import tvm
 from tilelang.ascend import transform as ascend_transform
-from tilelang.ascend.transform.distributed import prepare_distributed
+from tilelang.ascend.transform.distributed import mark_distributed, prepare_distributed
 from tilelang.backend.module import create_backend_context
 from tilelang.engine.lower import _prepare_device_codegen_mod, lower_to_host_device_ir
 
@@ -51,6 +52,22 @@ def test_preserve_transfer_regions_and_order(auto):
     assert transfers == [COMM + "write_impl", COMM + "commit_impl", COMM + "drain_impl"]
     regions = [op for op in calls if op.op.name == DIST + "region"]
     assert sorted((int(r.args[1]), int(r.args[2])) for r in regions) == [(8, 8), (24, 8)]
+
+
+@pytest.mark.parametrize("name", ["all_reduce", "all_to_all_varlen", "all_to_all_v_write"])
+def test_mc2_completion_footprints_only_track_payloads(name):
+    marked = mark_distributed(tvm.IRModule({name: mc2_collectives.CASES[name]}))
+    calls = {op.op.name: op for op in _calls(marked[name].body)}
+    prepare = calls[DIST + "mc2_" + name]
+    commit, wait = calls[DIST + "mc2_commit"], calls[DIST + "mc2_wait"]
+    (src,) = commit.annotations[DIST + "mc2_reads"]
+    ir.assert_structural_equal(src, prepare.args[0])
+    if name == "all_to_all_v_write":
+        # The second region is a peer table. The receive window is implicit.
+        assert DIST + "mc2_writes" not in wait.annotations
+    else:
+        (dst,) = wait.annotations[DIST + "mc2_writes"]
+        ir.assert_structural_equal(dst, prepare.args[1])
 
 
 def test_plain_sibling_still_uses_same_automatic_pipeline():

@@ -1,8 +1,11 @@
 """Preserve mesh regions and communication order through Ascend lowering."""
 
+from dataclasses import dataclass
 from math import prod
 
 from tvm import arith, ir, tirx
+
+from .communication_plan import Operand
 
 PRESERVE_ORDER = "tl.distributed.preserve_order"
 AUTO_SYNC = "tl.distributed.auto_sync"
@@ -49,13 +52,34 @@ _TEMP_CALL_ANNOTATIONS = (
     "tl.ascend.progress_handoff",
 )
 
+
+@dataclass(frozen=True)
+class _Mc2Op:
+    """GM arguments are payloads followed by peer tables, in IR order."""
+
+    payloads: tuple[str, ...]
+    tables: tuple[str, ...] = ()
+    domain: str = "collective"
+    # Group-owned endpoints have no corresponding IR argument.
+    implicit: tuple[Operand, ...] = ()
+
+
+_MC2_FIXED = _Mc2Op(("source", "destination"))
 _MC2_PREPARE_OPS = {
-    "tl.distributed.mc2_all_gather",
-    "tl.distributed.mc2_all_reduce",
-    "tl.distributed.mc2_reduce_scatter",
-    "tl.distributed.mc2_all_to_all",
-    "tl.distributed.mc2_all_to_all_varlen",
-    "tl.distributed.mc2_all_to_all_v_write",
+    "tl.distributed.mc2_all_gather": _MC2_FIXED,
+    "tl.distributed.mc2_all_reduce": _MC2_FIXED,
+    "tl.distributed.mc2_reduce_scatter": _MC2_FIXED,
+    "tl.distributed.mc2_all_to_all": _MC2_FIXED,
+    "tl.distributed.mc2_all_to_all_varlen": _Mc2Op(
+        ("source", "destination"),
+        tables=("send_counts", "send_displs", "recv_counts", "recv_displs"),
+    ),
+    "tl.distributed.mc2_all_to_all_v_write": _Mc2Op(
+        ("source",),
+        tables=("send_offsets", "send_sizes"),
+        domain="window",
+        implicit=(Operand(None, "receive_window", remote=True),),
+    ),
 }
 
 _COMM_DATA = {"v3_read", "v3_write", "v3_write_notify", "v3_write_value"}
@@ -208,14 +232,14 @@ def _annotate_completion_footprints(body):
         pending, submitted = [], []
         mc2_work: dict[tirx.Var, tuple[list[tirx.PrimExpr], list[tirx.PrimExpr]]] = {}
         for stmt in node.seq:
-            if isinstance(stmt, tirx.Bind) and _op_name(stmt.value) in _MC2_PREPARE_OPS:
-                call = stmt.value
-                op_name = _op_name(call)
-                reads = [call.args[0]] if len(call.args) >= 1 and _op_name(call.args[0]) == "tl.region" else []
-                writes = []
-                if op_name != "tl.distributed.mc2_all_to_all_v_write" and len(call.args) >= 2 and _op_name(call.args[1]) == "tl.region":
-                    writes = [call.args[1]]
-                mc2_work[stmt.var] = (reads, writes)
+            spec = _MC2_PREPARE_OPS.get(_op_name(stmt.value)) if isinstance(stmt, tirx.Bind) else None
+            if spec is not None:
+                # Commit/Wait track local payload regions, never peer tables or an implicit window.
+                regions = {"source": [], "destination": []}
+                for role, arg in zip(spec.payloads, stmt.value.args, strict=False):
+                    if _op_name(arg) == "tl.region":
+                        regions[role].append(arg)
+                mc2_work[stmt.var] = (regions["source"], regions["destination"])
                 continue
             if not isinstance(stmt, tirx.Evaluate):
                 continue
