@@ -2,16 +2,30 @@
 
 from tvm import DataType, arith, ir, tirx
 
-from .distributed import _MANUAL_SYNC_OPS, _name, _op_name
+from .distributed import _COMM_CONTROL, _COMM_DATA, _MANUAL_SYNC_OPS, _name, _op_name
 
-_DATA = {"v3_read", "v3_write", "v3_write_notify", "v3_write_value"}
-_CONTROL = {"v3_commit", "v3_drain"}
-_CTP = _DATA | _CONTROL
+# Window signals use UB_CTP without issuing work on a queue lane.
+_QUEUE_OPS = _COMM_DATA | _COMM_CONTROL
+_OP_PROTOCOL = {
+    "v3_pull": "ub_mem",
+    **dict.fromkeys(_QUEUE_OPS, "ub_ctp"),
+    "v3_wait": "ub_ctp",
+    "v3_read_signal": "ub_ctp",
+}
 # Read/write operands are (workspace, lane, remote, local, mode, context).
 _MODE = 4
 # Drain operands are (workspace, lane, peer, reads, context).
 _DRAIN_READS = 3
 _PUBLIC = {"v3_write_notify": "write", "v3_write_value": "write", "v3_wait": "wait_until", "v3_read_signal": "atomic_load"}
+
+
+def aiv_protocol(name: str) -> str | None:
+    """Resolve a normalized V3 operation for both kernel and parameter planning."""
+    if not name.startswith("v3_"):
+        return None
+    if name not in _OP_PROTOCOL:
+        raise ValueError(f"Unknown V3 communication operation: {name}")
+    return _OP_PROTOCOL[name]
 
 
 def _lane_count(kernel, analyzer):
@@ -73,7 +87,7 @@ def _lane_count(kernel, analyzer):
             if isinstance(node, (tirx.SeqStmt, tirx.IfThenElse)):
                 check(node, active, env)
                 return node
-            if isinstance(node, tirx.Call) and _name(node) in _CTP:
+            if isinstance(node, tirx.Call) and _name(node) in _QUEUE_OPS:
                 for bx in active:
                     lane = specialize(node.args[1], bx, env)
                     if not isinstance(lane, tirx.IntImm) or int(lane) != bx:
@@ -166,7 +180,7 @@ def prepare_aiv_comm(kernel):
 
     def same_domain(a, b):
         def peer(op):
-            return op.args[2] if _name(op) in _CONTROL else op.args[2].args[1]
+            return op.args[2] if _name(op) in _COMM_CONTROL else op.args[2].args[1]
 
         return (
             ir.structural_equal(a.args[0], b.args[0])
@@ -179,7 +193,7 @@ def prepare_aiv_comm(kernel):
         for stmt in seq:
             op = stmt.value if isinstance(stmt, tirx.Evaluate) else None
             name = _name(op)
-            if name in _DATA:
+            if name in _COMM_DATA:
                 for item in submitted:
                     if ir.structural_equal(item.args[0], op.args[0]) and not same_domain(item, op):
                         raise ValueError("Drain the channel before reusing its workspace for different peers or lanes")
@@ -209,11 +223,11 @@ def prepare_aiv_comm(kernel):
                 if all(_name(item) != "v3_read" for item in completed):
                     write_only_drains.add(op)
                 submitted = [item for item in submitted if not same_domain(item, op)]
-            elif name in _DATA:
+            elif name in _COMM_DATA:
                 submitted.append(op)
             elif submitted and not isinstance(stmt, (tirx.Evaluate, tirx.Bind, tirx.BufferStore)):
                 raise ValueError("Drain CommRW submissions before leaving straight-line control flow")
-            if name in _CTP:
+            if name in _QUEUE_OPS:
                 verified.add(op)
         if submitted:
             raise ValueError("Missing CommRW drain before leaving this block")
@@ -223,14 +237,11 @@ def prepare_aiv_comm(kernel):
             verify(node.seq)
         elif isinstance(node, tirx.Call):
             name = _name(node)
-            if name in _CTP:
+            if name in _QUEUE_OPS:
                 required.add(node)
-                protocols.add("ub_ctp")
-            if name == "v3_pull":
-                protocols.add("ub_mem")
-            if name in {"v3_wait", "v3_read_signal"}:
-                protocols.add("ub_ctp")
-            if name.startswith("v3_"):
+            protocol = aiv_protocol(name)
+            if protocol is not None:
+                protocols.add(protocol)
                 operations.append(_PUBLIC.get(name, name[3:]))
 
     tirx.stmt_functor.post_order_visit(kernel.body, visit)

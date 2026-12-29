@@ -3,6 +3,7 @@ import pytest
 import tilelang
 from tilelang.ascend import language as T
 from tilelang.ascend.distributed.codegen import export_source
+from tilelang.ascend.transform.distributed_v3 import aiv_protocol
 
 
 @T.prim_func
@@ -32,9 +33,15 @@ def exchange(X: T.Tensor((256,), "float32"), Y: T.Tensor((256,), "float32"), Z: 
 def test_remote_copy():
     dist_source = export_source(pull, backend="aiv_comm")
     assert dist_source.plan == ("pull",)
+    assert dist_source.protocols == ("ub_mem",)
     assert dist_source.mapped_params == dist_source.remote_params == dist_source.window_params
     assert dist_source.registered_params == ()
     assert ".Pull(" in dist_source.source and ".Get(" not in dist_source.source
+
+
+def test_unknown_v3_operation_has_no_default_protocol():
+    with pytest.raises(ValueError, match="v3_unknown"):
+        aiv_protocol("v3_unknown")
 
 
 def test_commrw():
@@ -116,6 +123,19 @@ def test_window_wait_only():
     assert a.window_params == a.signal_params == a.registered_params == (0,)
     assert a.mapped_params == a.remote_params == ()
     assert a.source.index("tl_commrw::wait_flag(") < a.source.index("asc_sync_data_barrier(DSB_DDR)") < a.source.index("PIPE_S, PIPE_MTE2")
+
+
+def test_window_read_signal_only():
+    @T.prim_func
+    def sample(Flag: T.Tensor((8,), "uint64"), Seen: T.Tensor((1,), "uint64")):
+        with T.Kernel(1, mesh=(2,)) as (rank, bx):
+            Seen[0] = T.atomic_load(Flag[0], "relaxed", scope="window")
+
+    a = export_source(sample)
+    assert a.plan == ("atomic_load",)
+    assert a.protocols == ("ub_ctp",)
+    assert a.registered_params == a.signal_params == (a.device_params.index("Flag"),)
+    assert a.mapped_params == a.remote_params == ()
 
 
 @T.prim_func

@@ -10,7 +10,7 @@ from tvm import tirx
 from tilelang.ascend.backend import _compile_aibin_with_cache
 from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
 from tilelang.ascend.transform.distributed import _name, has_distributed_calls
-from tilelang.ascend.transform.distributed_v3 import prepare_aiv_comm
+from tilelang.ascend.transform.distributed_v3 import aiv_protocol, prepare_aiv_comm
 from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, host_codegen, lower_to_host_device_ir
@@ -131,6 +131,7 @@ def lower_distributed(
         # The trailing launch record is internal, outside both user parameter tables.
         arguments = kernel.params[:-1]
         mapped_params, registered_params, remote_params = set(), set(), set()
+        params_by_protocol = {"ub_mem": mapped_params, "ub_ctp": registered_params}
         signals, zeros = set(), set()
         mc2_tasks = ()
         aiv_ops = set()
@@ -147,11 +148,10 @@ def lower_distributed(
             name = _name(node)
             if name.startswith("mc2_") and not mc2:
                 raise ValueError("MC2 operations require an explicit MC2 backend")
-            if name.startswith("v3_"):
+            protocol = aiv_protocol(name)
+            if protocol is not None:
                 aiv_ops.add(name)
-                # The enclosing AIV operation selects the address space. MC2
-                # has its own GM table and adds no AIV window requirements.
-                required = mapped_params if name == "v3_pull" else registered_params
+                required = params_by_protocol[protocol]
                 for arg in node.args:
                     kind = _name(arg)
                     if kind == "remote":
