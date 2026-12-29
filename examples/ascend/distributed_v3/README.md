@@ -1,6 +1,6 @@
 # Ascend 950DT distributed V3 examples
 
-For inference integration, start with the two-worker example. Each process submits its own rank on the framework's current stream. The standalone examples manage both ranks from one process and check the results with NumPy.
+For inference integration, start with the two-worker examples. Each process submits its own rank on the framework's current stream. The standalone examples manage both ranks from one process and check the results with NumPy.
 
 Both `dist.init` and `dist.bind` return a `CommContext`. `ctx.size` counts all ranks in the group.
 `ctx.local_ranks` and `ctx.devices` pair each rank managed by this process with its device.
@@ -9,6 +9,7 @@ Both `dist.init` and `dist.bind` return a `CommContext`. `ctx.size` counts all r
 | Example | Communication | Computation |
 | --- | --- | --- |
 | [Two-worker peer add](framework_pull_add.py) | Framework-owned group and UB_MEM window | Reuse the peer add kernel with Torch inputs and outputs |
+| [Two-worker sharded linear layer](framework_hybrid_gemm.py) | [Per-tensor bindings](#bind-views-in-a-mixed-protocol-kernel) for UB_MEM and CommRW | Reuse the sharded linear kernel with a mapped input outside the registered arena |
 | [Peer add](ub_mem_add.py) | UB_MEM pull into UB | Four blocks each add a row of 64 FP32 values |
 | [32 independent lanes](ub_ctp_lanes.py) | One UB_CTP channel per block to the other rank | Concurrent row exchange with per-row completion signals |
 | [ReduceScatter](ub_ctp_reduce_scatter.py) | UB_CTP reads with one commit | Each rank adds two nonadjacent rows to its local rows |
@@ -62,7 +63,13 @@ result = y + 1
 
 `kernel.artifact.communication` records the protocols and lanes required by the whole kernel. Its `mapped_params` and `registered_params` index `device_params` in device order. A UB_MEM pull source needs view-level `peer_ptrs`. CommRW endpoints need views in the registered arena. A parameter used by both paths needs both, even if the operations access different slices.
 
-For example, [hybrid_gemm](hybrid_gemm.py) pulls `X` and sends `Send` to the peer's `Y` with a notification in `Ready`. The framework can keep `X` outside the CommRW arena. The remote addresses of `Y` and `Ready` come from the arena bases in `rw` and the views' offsets.
+[framework_hybrid_gemm.py](framework_hybrid_gemm.py) runs the same `sharded_linear` kernel as [hybrid_gemm.py](hybrid_gemm.py). Each worker binds only the resources its tensors use.
+
+| Tensors | Binding |
+| --- | --- |
+| `X` | UB_MEM pulls from a separate buffer. Each rank uses a different offset, so `x_peer_ptrs` points to the exact view on each rank. |
+| `Send`, `Y`, `Ready` | CommRW uses matching offsets in the registered arena. The local send source, remote destination and notification slot need no per-view peer pointers. |
+| `W`, `PeerX` | Pass the local weight and the local copy of the peer input as ordinary Torch tensors. |
 
 ```python
 ctx = dist.bind(group=group, commrw=rw)
@@ -70,6 +77,16 @@ xw = dist.bind_window(ctx, x, peer_ptrs=x_peer_ptrs)
 sw = dist.bind_window(ctx, send)
 yw = dist.bind_window(ctx, y)
 ready_w = dist.bind_window(ctx, ready, signal=True)
+dist.wait(kernel(xw, w, peer_x, sw, yw, ready_w, ctx=ctx))
+```
+
+Run from the repository root with a dav-3510 distributed host build, Torch NPU, HCCL and Gloo. The example uses Torch NPU's private storage API to borrow buffers from two dedicated HCCL groups. Gloo handles the barriers so collectives cannot overwrite the borrowed buffers. Rank 0 prints the mapped and registered parameter names. Both ranks check the peer input, both output blocks and the notification.
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export ASCEND_NPU_ARCH=dav-3510
+ASCEND_RT_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc-per-node=2 \
+    examples/ascend/distributed_v3/framework_hybrid_gemm.py
 ```
 
 ## Run the standalone examples
