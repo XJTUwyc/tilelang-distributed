@@ -331,6 +331,28 @@ Each rank has two blocks. Each block pulls the second half of one peer row throu
 
 The grid-wide commit synchronizes the producers before AIV 0 submits AllReduce on B. CCU reads `inbox` directly at its local GM address. The kernel waits for the sum in `y`. The check compares both ranks' inputs, swapped inboxes and sums with NumPy. A separate guard at the start of A's window must remain unchanged.
 
+### Inspect the communication plan
+
+Use the same query for direct AIV, MC2 and mixed kernels. Run this from the repository root to inspect the mixed example without launching it.
+
+```python
+from examples.ascend.distributed_v3.mc2_mixed_all_reduce import mixed_all_reduce
+from tilelang.ascend.distributed.codegen import export_source
+
+source = export_source(mixed_all_reduce.get_tir(), backend="mc2_ccu")
+plan = source.comm_plan
+inbox = plan.requirements("inbox")
+print(inbox.mapped, inbox.registered)  # False True
+print([(op.name, arg.role) for op, arg in inbox.uses])
+# [('read', 'destination'), ('mc2_all_reduce', 'source')]
+```
+
+Bind `inbox` once. CommRW needs a registered destination and AllReduce reads the same local GM address. In contrast, `x` needs both mapping and registration. The output `y` only needs local GM.
+
+`plan.params` follows the DSL signature. `plan.device_order` maps each device slot back to a logical parameter. `plan.operations` lists static communication sites and `plan.tasks` retains each prepared task with its layout. A CCU window write targets the group's receive window, so its destination has no parameter index. The existing `source.mapped_params`, `source.registered_params`, `source.mc2_tasks` and `source.plan` are read-only views of this plan.
+
+`plan.launch.adapter` selects how to pack and submit the kernel. `plan.launch.engine` selects the engine for that adapter. Both MC2 engines use the MC2 adapter. A custom implementation on the same engine needs its own explicit launch support.
+
 ### Launch from a framework
 
 Call `run` once on each rank with a framework group and local contiguous NPU tensors in the kernel's argument order. The helper binds the group, compiles the chosen kernel, waits for completion and finalizes the context. The following check assumes the framework has selected the local NPU and supplied `group` with the [binding below](#framework-binding).

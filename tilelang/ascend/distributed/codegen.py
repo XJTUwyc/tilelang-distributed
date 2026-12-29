@@ -1,16 +1,18 @@
 """Ascend 950 JIT code generation for explicit AIV communication and MC2."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from math import prod
+from operator import attrgetter
 from pathlib import Path
 
 import tvm
 from tvm import tirx
 
 from tilelang.ascend.backend import _compile_aibin_with_cache
-from tilelang.ascend.transform.distributed_mc2 import Mc2Task, describe_mc2_tasks, prepare_mc2_owner, verify_mc2_protocol
-from tilelang.ascend.transform.distributed import _name, has_distributed_calls
-from tilelang.ascend.transform.distributed_v3 import aiv_protocol, prepare_aiv_comm
+from tilelang.ascend.transform.communication_plan import CommunicationPlan, resolve_launch
+from tilelang.ascend.transform.distributed import has_distributed_calls
+from tilelang.ascend.transform.distributed_mc2 import prepare_mc2_owner
 from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.contrib import bisheng
 from tilelang.engine.lower import _prepare_device_codegen_mod, host_codegen, lower_to_host_device_ir
@@ -18,34 +20,47 @@ from tilelang.engine.param import CompiledArtifact
 from tilelang.env import TILELANG_TEMPLATE_PATH
 from tilelang.transform import PassConfigKey
 
+from ._planner import plan_communication
+
 
 @dataclass(frozen=True)
 class DistributedSource:
     source: str
     symbol: str
-    # Device parameter order, NOT the DSL/host function argument order.
-    device_params: tuple[str, ...]
-    window_params: tuple[int, ...]
-    # A window can require both a UB_MEM view mapping and CommRW registration.
-    mapped_params: tuple[int, ...]
-    registered_params: tuple[int, ...]
+    comm_plan: CommunicationPlan
     backend: str
     target_arch: str
     blocks: int = 1
     mesh_shape: tuple[int, ...] = ()
-    remote_params: tuple[int, ...] = ()
     mixed: bool = False
-    protocols: tuple[str, ...] = ("ub_mem",)
-    plan: tuple[str, ...] = ()
-    signal_params: tuple[int, ...] = ()
-    zero_params: tuple[int, ...] = ()
-    lanes: int = 1
-    mc2_tasks: tuple[Mc2Task, ...] = ()
-    aiv_plan: tuple[str, ...] = ()
+
+    # Read-only compatibility views. Parameter indices always use device order.
+    device_params = property(attrgetter("comm_plan.device_params"))
+    protocols = property(attrgetter("comm_plan.protocols"))
+    lanes = property(attrgetter("comm_plan.lanes"))
+    window_params = property(lambda self: self.comm_plan.slots("window"))
+    mapped_params = property(lambda self: self.comm_plan.slots("mapped"))
+    registered_params = property(lambda self: self.comm_plan.slots("registered"))
+    remote_params = property(lambda self: self.comm_plan.slots("remote"))
+    signal_params = property(lambda self: self.comm_plan.slots("signal"))
+    zero_params = property(lambda self: self.comm_plan.slots("zero"))
+
+    @property
+    def aiv_plan(self):
+        return tuple(op.name for op in self.comm_plan.operations if op.resource.implementation == "aiv")
+
+    @cached_property
+    def mc2_tasks(self):
+        return tuple(op.descriptor for op in self.comm_plan.tasks if op.resource.implementation == "mc2")
+
+    @property
+    def plan(self):
+        """Legacy summary. Use comm_plan for binding and dispatch."""
+        return tuple(task.name for task in self.mc2_tasks) or self.aiv_plan
 
     def dump_plan(self):
         """Summarize static AIV sites, including those in a kernel with MC2 tasks."""
-        operations = self.aiv_plan if self.mc2_tasks else self.plan
+        operations = self.aiv_plan
         return dict(
             protocols=self.protocols,
             blocks=self.blocks,
@@ -106,9 +121,8 @@ def lower_distributed(
     """Lower once using the caller's target and pass context."""
     if not isinstance(func, tirx.PrimFunc):
         raise ValueError("Expected one distributed PrimFunc")
-    mc2 = {"mc2_aicpu_ts": "aicpu_ts", "mc2_ccu": "ccu"}.get(backend)
-    if not mc2 and backend != "aiv_comm":
-        raise ValueError(f"Unknown distributed backend: {backend}")
+    launch = resolve_launch(backend)
+    mc2 = launch.adapter == "mc2"
     target_arch = bisheng.get_target_npu_arch(context.target)
     if target_arch != "dav-3510":
         raise ValueError("The distributed compiler currently targets dav-3510")
@@ -128,82 +142,25 @@ def lower_distributed(
         owner = None
         if mc2:
             kernel, owner = prepare_mc2_owner(kernel)
-        # The trailing launch record is internal, outside both user parameter tables.
-        arguments = kernel.params[:-1]
-        mapped_params, registered_params, remote_params = set(), set(), set()
-        params_by_protocol = {"ub_mem": mapped_params, "ub_ctp": registered_params}
-        signals, zeros = set(), set()
-        mc2_tasks = ()
-        aiv_ops = set()
-
-        indices = {param: i for i, param in enumerate(arguments)}
-
-        def param_index(region):
-            base = region.args[0]
-            if base not in indices:
-                raise ValueError("Mesh regions must use a kernel parameter")
-            return indices[base]
-
-        def visit(node):
-            name = _name(node)
-            if name.startswith("mc2_") and not mc2:
-                raise ValueError("MC2 operations require an explicit MC2 backend")
-            protocol = aiv_protocol(name)
-            if protocol is not None:
-                aiv_ops.add(name)
-                required = params_by_protocol[protocol]
-                for arg in node.args:
-                    kind = _name(arg)
-                    if kind == "remote":
-                        index = param_index(arg.args[0])
-                        remote_params.add(index)
-                        required.add(index)
-                    elif kind == "region":
-                        required.add(param_index(arg))
-            if name in {"v3_wait", "v3_read_signal"}:
-                signals.add(param_index(node.args[0]))
-            elif name == "v3_write_notify":
-                signals.add(param_index(node.args[4].args[0]))
-            elif name == "v3_write_value" and isinstance(node.args[3], tirx.IntImm) and int(node.args[3]) == 0:
-                zeros.add(param_index(node.args[2].args[0]))
-
-        tirx.stmt_functor.post_order_visit(kernel.body, visit)
-        if signals & zeros:
-            raise ValueError("Signal epochs must be nonzero")
-        protocols, aiv_plan, lanes = (), (), 1
-        if aiv_ops or not mc2:
-            kernel, protocols, aiv_plan, lanes = prepare_aiv_comm(kernel)
-            if not aiv_plan:
-                raise ValueError("Expected an explicit AIV communication operation")
-        plan = aiv_plan
+        version = bisheng.get_cann_version(bisheng.get_cann_home()) if mc2 else None
+        kernel, plan = plan_communication(func, kernel, launch, world, version)
         if mc2:
-            # Only collective tasks consume MC2 tiling records.
-            prepares = verify_mc2_protocol(kernel.body, world)
-            mc2_tasks = describe_mc2_tasks(
-                prepares, indices, func, world=world, engine=mc2, cann_version=bisheng.get_cann_version(bisheng.get_cann_home())
-            )
-            plan = tuple(task.name for task in mc2_tasks)
-            # AICPU SetCcTilingV2 searches only HCCL_ALG_SUPPORT_NUM offsets.
-            if mc2 == "aicpu_ts" and len(plan) > 2:
-                raise ValueError("MC2 AICPU supports up to 2 tiling records in one launch")
-            if mc2 != "ccu" and "mc2_all_to_all_v_write" in plan:
-                raise NotImplementedError("MC2 window writes require CCU on Ascend 950")
             if owner is not None:
                 kernel = _assign_mc2_owner(kernel, owner)
-            kernel = kernel.with_attr("tl.distributed.mc2", mc2)
-            kernel = kernel.with_attr("tl.distributed.tasks", len(mc2_tasks))
+            kernel = kernel.with_attr("tl.distributed.mc2", launch.engine)
+            kernel = kernel.with_attr("tl.distributed.tasks", len(plan.tasks))
 
         kernel = kernel.with_attr("tl.distributed.world_size", world)
         blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
-        if "ub_ctp" in protocols:
-            kernel = kernel.with_attr("tl.distributed.ctp_lanes", lanes)
+        if "ub_ctp" in plan.protocols:
+            kernel = kernel.with_attr("tl.distributed.ctp_lanes", plan.lanes)
         device = tvm.IRModule({gvar: kernel})
         # The MC2 runtime consumes a standalone AIBIN even for kernels with AIV communication.
-        if enable_device_compile and not mc2:
+        if enable_device_compile and launch.adapter == "host":
             current = tvm.transform.PassContext.current()
             cfg = dict(current.config)
             flags = bisheng.normalize_options(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
-            cfg[PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = [*compile_options(backend, protocols), *flags]
+            cfg[PassConfigKey.TL_DEVICE_COMPILE_FLAGS] = [*compile_options(backend, plan.protocols), *flags]
             with tvm.transform.PassContext(opt_level=current.opt_level, config=cfg):
                 module = context.codegen_device(device, compile_device=True)
         else:
@@ -211,30 +168,19 @@ def lower_distributed(
         kernel_source = module.inspect_source()
 
     rt_mod = None
-    if enable_host_codegen and not mc2:
+    if enable_host_codegen and launch.adapter == "host":
         host = host_codegen(host, context)
         host.import_module(module)
         rt_mod = host
     source = DistributedSource(
         source=kernel_source,
         symbol=str(kernel.attrs["global_symbol"]),
-        device_params=tuple(param.name for param in arguments),
-        window_params=tuple(sorted(mapped_params | registered_params)),
-        mapped_params=tuple(sorted(mapped_params)),
-        registered_params=tuple(sorted(registered_params)),
+        comm_plan=plan,
         backend=backend,
         target_arch=target_arch,
         blocks=blocks,
         mesh_shape=shape,
-        remote_params=tuple(sorted(remote_params)),
         mixed="__mix__(1, 2)" in kernel_source,
-        protocols=protocols,
-        plan=plan,
-        signal_params=tuple(sorted(signals)),
-        zero_params=tuple(sorted(zeros)),
-        lanes=lanes,
-        mc2_tasks=mc2_tasks,
-        aiv_plan=aiv_plan,
     )
     return DistributedArtifact(
         host, device, params, kernel_source, rt_mod=rt_mod, target=target, target_host=target_host, communication=source
@@ -248,23 +194,22 @@ def compile_options(backend, protocols):
     headers = sdk / "asc" / "include"
     comm_headers = headers / "comm_api" / "aicore"
     version = bisheng.get_cann_version(home)
-    if backend == "aiv_comm":
+    adapter = resolve_launch(backend).adapter
+    if adapter == "host":
         # UB_MEM needs no CommRW headers. The framework's symmetric memory
         # provider also runs on the 9.3 SDK, whose CommRW ABI differs.
         supported = ("9.1.0", "9.2.1") if "ub_ctp" in protocols else ("9.1.0", "9.2.1", "9.3.0-beta.1")
         if not home or not any(version == v or version.startswith(v + ".") for v in supported):
             raise RuntimeError(f"Compiling {protocols} requires CANN {', '.join(supported)}")
-    elif backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+    elif adapter == "mc2":
         if not (headers / "adv_api" / "hccl" / "hccl.h").is_file():
             raise RuntimeError("MC2 requires the selected CANN SDK Hccl device API")
-    else:
-        raise ValueError(f"Unknown distributed backend: {backend}")
     compiler = Path(bisheng.find_bisheng_path()).resolve()
     # Relocatable shared CANN installations may symlink bin/bisheng to
     # a sibling tool directory. Match their explicit SDK entry point.
     sdk_compiler = sdk / "bin" / "bisheng"
     if not compiler.is_relative_to(sdk.resolve()) and not (
-        backend in {"mc2_aicpu_ts", "mc2_ccu"} and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
+        adapter == "mc2" and sdk_compiler.is_file() and compiler == sdk_compiler.resolve()
     ):
         raise RuntimeError(f"Bisheng {compiler} does not belong to the selected CANN SDK {sdk}")
     includes = [
@@ -283,7 +228,7 @@ def compile_options(backend, protocols):
             raise RuntimeError("CommRW requires CANN Hcomm device headers")
         includes.insert(0, comm_headers)
     options = [f"-I{path}" for path in includes]
-    if backend in {"mc2_aicpu_ts", "mc2_ccu"}:
+    if adapter == "mc2":
         # The SDK reads the scalar tiling buffer through its internal types.
         # 9.3.T1 otherwise folds the CCU AllGather path into a loop in -O2.
         options.append("-fno-strict-aliasing")

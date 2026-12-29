@@ -2,7 +2,7 @@
 
 import json
 import os
-from dataclasses import asdict
+from dataclasses import fields
 
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.contrib import bisheng
@@ -17,16 +17,16 @@ class _AscendDistributedCacheMixin:
         if getattr(func, "attrs", None) and "tl.distributed.mesh_shape" in func.attrs:
             # Plain Ascend targets can inherit the actual arch from ASCEND_NPU_ARCH.
             arch = bisheng.get_target_npu_arch(kwargs["target"])
-            # Older plans lack per-parameter mapping and registration requirements.
-            kwargs["toolchain"] = {**(kwargs.get("toolchain") or {}), "npu_arch": arch, "aiv_plan_version": "7"}
+            # Old entries store flat window tuples rather than a unified plan.
+            kwargs["toolchain"] = {**(kwargs.get("toolchain") or {}), "npu_arch": arch, "communication_plan_version": "8"}
         return super()._generate_key(func, *args, **kwargs)
 
     def _save_kernel_source_code_to_disk(self, kernel, cache_path, verbose=False):
         super()._save_kernel_source_code_to_disk(kernel, cache_path, verbose)
         source = getattr(kernel.artifact, "communication", None)
         if source is not None:
-            data = asdict(source)
-            del data["source"]  # Already stored in device_kernel.asc.
+            data = {f.name: getattr(source, f.name) for f in fields(source) if f.name not in {"source", "comm_plan"}}
+            data["comm_plan"] = source.comm_plan.to_dict()
             self._safe_write_file(os.path.join(cache_path, "communication.json"), "w", lambda file: json.dump(data, file))
 
     def _get_required_files(self, cache_path):

@@ -7,7 +7,8 @@ import tvm
 from tvm import arith, tirx
 
 from ..language.mc2 import _check_fixed_layout
-from .distributed import _mc2_world_arg, _name
+from .communication_plan import Operand, Operation, Resource
+from .distributed import _MC2_PREPARE_OPS, _mc2_world_arg, _name, _op_name
 
 _COMMIT = "mc2_commit"
 _WAIT = "mc2_wait"
@@ -130,18 +131,18 @@ def _constant(expr, analyzer):
     return int(value.value) if isinstance(value, tirx.IntImm) else None
 
 
-def describe_mc2_tasks(calls, indices, func, *, world, engine, cann_version):
+def describe_mc2_tasks(calls, indices, params, func, *, world, engine, cann_version):
     """Resolve device operands and check layouts in verified preparation order."""
     analyzer = arith.Analyzer()
     ccu = engine == "ccu"
-    # Host/device splitting drops the original buffer map. Match by name as
-    # the launcher does, retaining the device ABI index for each table.
-    shapes = {buf.name: buf.shape for buf in func.buffer_map.values()}
+    # Only the original function retains buffer shapes. Its logical IDs
+    # remain valid if the split kernel renames an aliased storage variable.
+    shapes = {i: func.buffer_map[p].shape for i, p in enumerate(func.params) if p in func.buffer_map}
 
     def scalar(expr):
         return _constant(expr, analyzer)
 
-    def describe(call):
+    def describe(call, operands):
         name, args = _name(call), call.args
         dtype = str(args[0].args[0].type_annotation.element_type.dtype)
         width = tvm.DataType(dtype).bits // 8
@@ -149,12 +150,20 @@ def describe_mc2_tasks(calls, indices, func, *, world, engine, cann_version):
         # Writes use one byte-addressed payload. Other operations have two
         # element-addressed payloads. Any remaining regions are peer tables.
         payloads = 1 if name == _WRITE else 2
-        table_count = {_WRITE: 2, _VARLEN: 4}.get(name, 0)
-        for i, region in enumerate(args[: payloads + table_count]):
+        roles = ["source"] if name == _WRITE else ["source", "destination"]
+        if name == _WRITE:
+            roles.extend(("send_offsets", "send_sizes"))
+        elif name == _VARLEN:
+            roles.extend(("send_counts", "send_displs", "recv_counts", "recv_displs"))
+        for i, role in enumerate(roles):
+            region = args[i]
             if _name(region) != "region":
                 raise ValueError("Expected an MC2 GM region")
             base, offset, count = region.args[:3]
-            shape = shapes.get(base.name)
+            if base not in params:
+                raise ValueError("MC2 regions must use a kernel parameter")
+            operands.append(Operand(params[base], role))
+            shape = shapes.get(params[base])
             size, start = scalar(count), scalar(offset)
             if shape is None or size is None or size <= 0 or any(not isinstance(d, tirx.IntImm) for d in shape):
                 raise ValueError("MC2 requires static GM tensor shapes and positive static region sizes")
@@ -166,8 +175,6 @@ def describe_mc2_tasks(calls, indices, func, *, world, engine, cann_version):
             if i < payloads:
                 capacities.append(size * width if name == _WRITE else size)
             else:
-                if base not in indices:
-                    raise ValueError("MC2 tables must be GM kernel parameters")
                 if size != world:
                     table = "byte" if name == _WRITE else "count and displacement"
                     raise ValueError(f"MC2 {table} tables require one entry per rank")
@@ -211,7 +218,24 @@ def describe_mc2_tasks(calls, indices, func, *, world, engine, cann_version):
             **metadata,
         )
 
-    return tuple(describe(call) for call in calls)
+    operations = []
+    for call in calls:
+        operands = []
+        task = describe(call, operands)
+        window = task.name == _WRITE
+        if window:
+            # The remote byte offset lives in task.write_args. No destination parameter exists.
+            operands.append(Operand(None, "receive_window", remote=True))
+        resource = Resource("mc2", "window" if window else "collective")
+        operations.append(Operation(task.name, resource, tuple(operands), task))
+    if engine == "aicpu_ts" and len(operations) > 2:
+        raise ValueError("MC2 AICPU supports up to 2 tiling records in one launch")
+    if any(op.resource.domain == "window" for op in operations):
+        if not ccu:
+            raise NotImplementedError("MC2 window writes require CCU on Ascend 950")
+        if any(op.resource.domain != "window" for op in operations):
+            raise ValueError("Launch MC2 window writes separately from ordinary collectives")
+    return tuple(operations)
 
 
 @dataclass
@@ -258,20 +282,13 @@ def _step_kind(stmt):
     return _name(stmt.value) if isinstance(stmt, (tirx.Bind, tirx.Evaluate)) else ""
 
 
-def _mc2_calls(stmt, local_vars=None):
+def _mc2_calls(stmt):
     """Include nested calls so the verifier can detect any skipped steps."""
     calls = set()
 
     def visit(node):
         if _name(node).startswith("mc2_"):
             calls.add(node)
-        if local_vars is not None:
-            if isinstance(node, tirx.AttrStmt) and node.attr_key == "thread_extent":
-                local_vars.add(node.node.var)
-            elif isinstance(node, tirx.For):
-                local_vars.add(node.loop_var)
-            elif isinstance(node, tirx.Bind):
-                local_vars.add(node.var)
 
     tirx.stmt_functor.post_order_visit(stmt, visit)
     return calls
@@ -546,11 +563,9 @@ def _verify_steps(steps, world, local_vars):
         raise ValueError("MC2 Work needs exactly repeat commits and waits in the same block for every round")
 
 
-def verify_mc2_protocol(body, world):
+def verify_mc2_protocol(body, world, calls, local_vars):
     """Return the verified prepare calls in device order for host-side tiling."""
     schedules, _, _ = _schedule(body)
-    local_vars = set()
-    calls = _mc2_calls(body, local_vars)
     # TIR shares loop-invariant calls across unrolled iterations. Use object
     # identity for coverage only, keeping every scheduled occurrence below.
     if calls != {stmt.value for steps in schedules for stmt, _ in steps}:
@@ -564,3 +579,19 @@ def verify_mc2_protocol(body, world):
     if not prepares:
         raise ValueError("MC2 requires Prepare -> Commit -> Wait in one block")
     return tuple(prepares)
+
+
+def plan_mc2_tasks(kernel, sites, indices, params, func, *, world, engine, cann_version):
+    """Use identities for coverage and verified Work occurrences for tiling order."""
+    calls = set()
+    for _, name, call in sites.calls:
+        if name.startswith("mc2_"):
+            if _op_name(call) not in _MC2_PREPARE_OPS and name not in _CONTROL:
+                raise ValueError(f"Unknown MC2 communication operation: {name}")
+            calls.add(call)
+    prepares = verify_mc2_protocol(kernel.body, world, calls, sites.local_vars)
+    tasks = describe_mc2_tasks(prepares, indices, params, func, world=world, engine=engine, cann_version=cann_version)
+    work = [(index, call) for index, call in sites.bindings if _op_name(call) in _MC2_PREPARE_OPS]
+    if len(work) != len(prepares) or any(not call.same_as(expected) for (_, call), expected in zip(work, prepares, strict=True)):
+        raise ValueError("MC2 work bindings disagree with verified preparation order")
+    return [(index, task) for (index, _), task in zip(work, tasks, strict=True)]

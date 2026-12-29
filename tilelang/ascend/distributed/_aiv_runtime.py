@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes as C
 
-from ._kernel import AivCommKernel as AivCommKernel
 from ._runtime import _HOST_TO_DEVICE, _Q
 
 
@@ -52,7 +51,7 @@ def _write_rank_record(native, ptr, kernel, rank, size, regions):
         locals_[i], bytes_[i] = local, nbytes
         if signal:
             peers[i * size + rank] = 1
-        if kernel.device_params[i] in kernel._remote:
+        if kernel.comm_plan.bindings[i].remote:
             for peer, base in enumerate(mapped):
                 if peer != rank:
                     peers[i * size + peer] = base

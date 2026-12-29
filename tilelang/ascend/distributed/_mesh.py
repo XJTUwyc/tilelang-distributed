@@ -13,7 +13,7 @@ import numpy as np
 
 from ._aiv_runtime import _ctp_bytes, _validate_channels, _write_ctp, _write_rank_record
 from ._context import LocalRank
-from ._kernel import _DTYPES, AivCommKernel, Mc2Kernel
+from ._kernel import _DTYPES, DistributedKernel
 from ._mc2_agreement import check_agreement
 from ._mc2_runtime import _MC2_PREFIX, _mc2_extra, _scalar, _write_mc2_record
 from ._mc2_service import ENGINES, Mc2Service
@@ -358,7 +358,7 @@ class _OwnedCommRuntime:
     def _prepare(self, kernel):
         if kernel in self._kernels:
             return self._kernels[kernel]
-        if not isinstance(kernel, Mc2Kernel):
+        if not kernel.uses_mc2:
             # Keep the generated host callable alive while its work is in flight.
             self._kernels[kernel] = None
             return None
@@ -375,46 +375,42 @@ class _OwnedCommRuntime:
         self._kernels[kernel] = tuple(handles)
         return self._kernels[kernel]
 
-    def launch(self, kernel: AivCommKernel, args, stream):
+    def launch(self, kernel: DistributedKernel, args, stream):
         if stream is not None:
             raise ValueError("The standalone context owns its streams")
         with self._lock:
             self._require(idle=True)
-            mc2 = isinstance(kernel, Mc2Kernel)
+            mc2 = kernel.uses_mc2
             if mc2:
                 if kernel.write_tasks:
-                    if not self._ccu_window or kernel.source.backend != "mc2_ccu":
+                    if not self._ccu_window or kernel.comm_plan.launch.engine != "ccu":
                         raise ValueError("MC2 window writes require mc2_window=True on the window group")
-                    if kernel.write_tasks != len(kernel.source.plan):
-                        raise ValueError("Launch MC2 window writes separately from ordinary collectives")
                 elif not self._mc2_comms:
                     raise ValueError("Configure mc2_engine at initialization for ordinary MC2 collectives")
-                elif kernel.source.backend != "mc2_" + self.mc2_engine:
+                elif kernel.comm_plan.launch.engine != self.mc2_engine:
                     raise ValueError("MC2 kernel and context require the same engine")
-            bindings = {}
-            for (name, shape, dtype), buf in zip(kernel._parameters, args):
+            bindings = []
+            for (name, shape, dtype), buf in zip(kernel.params, args, strict=True):
                 if not shape:
-                    bindings[name] = _scalar(buf, dtype)
+                    bindings.append(_scalar(buf, dtype))
                     continue
                 if not isinstance(buf, MeshBuffer) or buf not in self._resources:
                     raise ValueError(f"{name}: expected a live allocation from this context")
                 if buf.shape != shape or buf.dtype != dtype:
                     raise ValueError(f"{name}: expected shape {shape} and dtype {dtype}")
-                if name in kernel._remote and buf._offset is None:
-                    raise ValueError(f"{name}: remote input requires dist.alloc_window")
-                bindings[name] = buf
+                bindings.append(buf)
             buffers = [b for b in args if isinstance(b, MeshBuffer)]
             if len(set(buffers)) != len(buffers):
                 raise ValueError("Aliased arguments are not supported by the standalone launcher")
             size = len(self.devices)
-            order = tuple(bindings[name] for name in kernel.device_params)
-            for i in kernel.registered_params:
-                if order[i]._offset is None:
-                    raise ValueError(f"{kernel.device_params[i]}: CommRW requires a registered window from dist.alloc_window")
-            if any(not order[i]._signal for i in kernel._signals):
-                raise ValueError("Window waits, samples and notifications require dist.alloc_window(..., signal=True)")
-            if any(order[i]._signal for i in kernel._zeros):
-                raise ValueError("Signal epochs must be nonzero. Use signal=False for ordinary control values")
+            order = tuple(bindings[i] for i in kernel.comm_plan.device_order)
+            for i, binding in kernel.comm_plan.windows:
+                name = kernel.device_params[i]
+                if binding.remote and order[i]._offset is None:
+                    raise ValueError(f"{name}: remote input requires dist.alloc_window")
+                if binding.registered and order[i]._offset is None:
+                    raise ValueError(f"{name}: CommRW requires a registered window from dist.alloc_window")
+                binding.check_signal(name, order[i]._signal)
             if mc2:
                 check_agreement(self, kernel.source, order)
             work = MeshWork(self)
@@ -427,10 +423,10 @@ class _OwnedCommRuntime:
                 for rank, (dev, _) in enumerate(self._streams):
                     self._n.device(dev)
                     regions = []
-                    for i in kernel.window_params:
+                    for i, binding in kernel.comm_plan.windows:
                         buf = order[i]
                         mapped = ()
-                        if kernel.device_params[i] in kernel._remote:
+                        if binding.remote:
                             mapped = tuple(base + buf._offset for base in self._windows[rank][2])
                         regions.append((i, buf._pointers[rank], buf.nbytes, mapped, buf._signal))
                     _write_rank_record(self._n, self._records[rank], kernel, rank, size, regions)

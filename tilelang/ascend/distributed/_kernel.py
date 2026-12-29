@@ -1,75 +1,65 @@
-"""AIV communication and MC2 kernel definitions and builders."""
+"""One callable for distributed kernels, with a plan-selected launch adapter."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
+from operator import attrgetter
+from typing import TYPE_CHECKING
 
 from ._context import CommContext
 from ._runtime import _check_blocks, _mesh_shape
+
+if TYPE_CHECKING:
+    from .codegen import DistributedSource
 
 _MAX_PARAMS = 16
 _DTYPES = {"float32", "int32", "float16", "bfloat16", "uint64"}
 
 
 @dataclass(frozen=True, eq=False)
-class AivCommKernel:
-    """Compiled kernel with explicit AIV communication over UB_MEM, UB_CTP or both."""
+class DistributedKernel:
+    source: DistributedSource
+    # (name, shape, dtype) triples in DSL argument order.
+    params: tuple
+    invoke: Callable | None = field(default=None, repr=False)
+    binary: bytes | None = field(default=None, repr=False)
+    scalar_types: tuple = ()
 
-    mesh_shape: tuple[int, ...]
-    blocks: int
-    device_params: tuple[str, ...]
-    window_params: tuple[int, ...]
-    invoke: Callable | None = field(repr=False)
-    # (name, shape, dtype) triples in original DSL parameter order.
-    _parameters: tuple
-    _remote: frozenset[str]
-    _mixed: bool
-    mapped_params: tuple[int, ...]
-    registered_params: tuple[int, ...]
-    protocols: tuple[str, ...] = ("ub_mem",)
-    _signals: tuple = ()
-    _zeros: tuple = ()
-    lanes: int = 1
+    comm_plan = property(attrgetter("source.comm_plan"))
+    blocks = property(attrgetter("source.blocks"))
+    device_params = property(attrgetter("source.device_params"))
+    protocols = property(attrgetter("source.protocols"))
+    write_tasks = property(attrgetter("comm_plan.window_writes"))
+
+    @property
+    def uses_mc2(self):
+        return self.comm_plan.launch.adapter == "mc2"
 
     def __call__(self, *args, ctx=None, stream=None):
         if not isinstance(ctx, CommContext):
             raise ValueError("Provide a context from dist.bind or dist.init")
-        _mesh_shape(self.mesh_shape, ctx.size)
-        _check_blocks(self.blocks, self._mixed, ctx._limits)
+        _mesh_shape(self.source.mesh_shape, ctx.size)
+        _check_blocks(self.blocks, self.source.mixed, ctx._limits)
         for protocol in self.protocols:
             if protocol not in ctx.protocols:
                 if not ctx.protocols:
                     raise ValueError("AIV communication requires an AIV group")
                 raise ValueError(f"Context missing required protocol {protocol}")
-        if "ub_ctp" in self.protocols and self.lanes > ctx.lanes:
-            raise ValueError(f"Kernel needs {self.lanes} independent CommRW lanes per peer, context provides {ctx.lanes}")
-        if len(args) != len(self._parameters):
+        if "ub_ctp" in self.protocols and self.comm_plan.lanes > ctx.lanes:
+            raise ValueError(f"Kernel needs {self.comm_plan.lanes} independent CommRW lanes per peer, context provides {ctx.lanes}")
+        if len(args) != len(self.params):
             raise ValueError("Wrong number of kernel arguments")
         return ctx._launch(self, args, stream)
 
 
-@dataclass(frozen=True, eq=False, kw_only=True)
-class Mc2Kernel(AivCommKernel):
-    """An ordinary distributed image with an additional collective task plan."""
-
-    source: object
-    binary: bytes = field(repr=False)
-    scalar_types: tuple = ()
-
-    @property
-    def write_tasks(self):
-        return self.source.plan.count("mc2_all_to_all_v_write")
-
-    @property
-    def params(self):
-        return self._parameters
-
-
 def build_distributed_kernel(func, source, invoke=None):
     """Map DSL arguments for an AIV host callable or an MC2 device image."""
-    mc2 = source.backend.startswith("mc2_")
+    adapter = source.comm_plan.launch.adapter
+    if adapter not in ("host", "mc2"):
+        raise ValueError(f"Unsupported distributed launch adapter: {adapter}")
+    mc2 = adapter == "mc2"
     specs = []
     for p in func.params:
         if p not in func.buffer_map:
@@ -91,43 +81,21 @@ def build_distributed_kernel(func, source, invoke=None):
             raise ValueError("Expected a supported buffer dtype with positive static dimensions")
         specs.append((name, shape, dtype))
     order = source.device_params
-    if (
-        not 1 <= len(specs) <= _MAX_PARAMS
-        or len(order) != len(specs)
-        or len(set(order)) != len(order)
-        or set(order) != {p[0] for p in specs}
-    ):
+    if not 1 <= len(specs) <= _MAX_PARAMS or len(order) != len(specs) or source.comm_plan.params != tuple(p[0] for p in specs):
         raise ValueError("Cannot map the original buffers to the device ABI")
     if (not mc2 and not source.remote_params) or not set(source.remote_params).issubset(source.window_params):
         raise ValueError("Expected compiler-identified remote windows")
-    remote = frozenset(order[i] for i in source.remote_params)
-    common = dict(
-        mesh_shape=source.mesh_shape,
-        blocks=source.blocks,
-        device_params=order,
-        window_params=source.window_params,
-        mapped_params=source.mapped_params,
-        registered_params=source.registered_params,
-        _parameters=tuple(specs),
-        _remote=remote,
-        _mixed=source.mixed,
-        protocols=source.protocols,
-        _signals=source.signal_params,
-        _zeros=source.zero_params,
-        lanes=source.lanes,
-    )
     if not mc2:
         if invoke is None:
             raise ValueError("AIV kernels require a host callable")
-        return AivCommKernel(invoke=invoke, **common)
+        return DistributedKernel(source, tuple(specs), invoke=invoke)
 
     from .codegen import compile_device
 
     scalars = {name: dtype for name, shape, dtype in specs if not shape}
-    return Mc2Kernel(
-        invoke=None,
-        source=source,
+    return DistributedKernel(
+        source,
+        tuple(specs),
         binary=bytes(compile_device(source)),
         scalar_types=tuple(scalars.get(name) for name in order) if scalars else (),
-        **common,
     )

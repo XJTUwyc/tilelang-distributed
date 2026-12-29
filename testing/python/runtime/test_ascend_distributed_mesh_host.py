@@ -1,5 +1,4 @@
 import ctypes as C
-from dataclasses import replace
 from unittest.mock import Mock
 
 import numpy as np
@@ -8,6 +7,9 @@ import pytest
 import tilelang
 from tilelang.ascend import distributed as dist
 from tilelang.ascend.distributed import _mesh as m
+from tilelang.ascend.distributed._kernel import DistributedKernel
+from tilelang.ascend.distributed.codegen import DistributedSource
+from tilelang.ascend.transform.communication_plan import CommunicationPlan, Operand, Operation, Resource, resolve_launch
 from tilelang.testing import without_kernel_cache
 
 
@@ -114,19 +116,15 @@ def live(monkeypatch):
         dist.finalize(ctx=ctx)
 
 
-def kernel(fake):
-    return m.AivCommKernel(
-        (2,),
-        28,
-        ("out", "source"),
-        (1,),
-        fake.invoke,
-        (("source", (8,), "int32"), ("out", (8,), "int32")),
-        frozenset({"source"}),
-        True,
-        mapped_params=(1,),
-        registered_params=(),
-    )
+def kernel(fake, *, mesh_shape=(2,), blocks=28, lanes=1, ctp=False):
+    remote = Operand(0, "source", remote=True)
+    if ctp:
+        operation = Operation("read", Resource("aiv", "window", "ub_ctp"), (remote, Operand(1, "destination")))
+    else:
+        operation = Operation("pull", Resource("aiv", "window", "ub_mem"), (remote,))
+    plan = CommunicationPlan(("source", "out"), (1, 0), (operation,), resolve_launch("aiv_comm"), lanes)
+    source = DistributedSource("", "test", plan, "aiv_comm", "dav-3510", blocks, mesh_shape, mixed=not ctp)
+    return DistributedKernel(source, (("source", (8,), "int32"), ("out", (8,), "int32")), invoke=fake.invoke)
 
 
 @pytest.mark.parametrize(
@@ -255,7 +253,7 @@ def test_standalone_reuses_ordered_ranks_across_kernel_shapes(monkeypatch):
         with pytest.raises(ValueError, match="number of ranks"):
             kernel(fake)(x, y, ctx=ctx)
         for shape in ((4,), (2, 2)):
-            k = replace(kernel(fake), mesh_shape=shape)
+            k = kernel(fake, mesh_shape=shape)
             dist.wait(k(x, y, ctx=ctx))
         assert [c[1] for c in fake.calls if c[0] == "submit"] == devices * 2
         assert fake.groups == [None]
@@ -346,10 +344,10 @@ def test_preflight_refusals(live):
         k(local, a, ctx=ctx)
     with pytest.raises(ValueError, match="Aliased"):
         k(a, a, ctx=ctx)
-    too_many_blocks = replace(k, blocks=32)
+    too_many_blocks = kernel(fake, blocks=32)
     with pytest.raises(ValueError, match="capacity"):
         too_many_blocks(a, local, ctx=ctx)
-    wrong_mesh = replace(k, mesh_shape=(2, 2))
+    wrong_mesh = kernel(fake, mesh_shape=(2, 2))
     with pytest.raises(ValueError, match="number of ranks"):
         wrong_mesh(a, local, ctx=ctx)
     with pytest.raises(MemoryError):
@@ -483,16 +481,7 @@ def test_standalone_ctp_lanes(ctp_mesh):
     assert tables[1][3::2] == tuple(range(100, 164, 2))
     x = dist.alloc_window((8,), "int32", ctx=ctx)
     y = dist.alloc_window((8,), "int32", ctx=ctx)
-    spec = replace(
-        kernel(fake),
-        blocks=32,
-        lanes=32,
-        protocols=("ub_ctp",),
-        window_params=(0, 1),
-        mapped_params=(),
-        registered_params=(0, 1),
-        _mixed=False,
-    )
+    spec = kernel(fake, blocks=32, lanes=32, ctp=True)
     local = dist.alloc_local((8,), "int32", ctx=ctx)
     with pytest.raises(ValueError, match="out: .*registered window"):
         spec(x, local, ctx=ctx)

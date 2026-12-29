@@ -12,7 +12,6 @@ from . import _aiv_runtime as aiv_runtime
 from . import _mc2_runtime as mc2_runtime
 from . import _runtime as runtime
 from ._context import LocalRank
-from ._kernel import Mc2Kernel
 from ._mc2_agreement import check_rank_layout
 from ._mc2_service import ENGINES
 
@@ -251,10 +250,10 @@ class _BoundCommRuntime:
     def _arguments(self, kernel, args):
         if "ub_ctp" in kernel.protocols and _view(self._commrw.arena, self.device, arena=True) != self._arena:
             raise ValueError("CommRW arena changed after binding")
-        bindings, spans = {}, []
-        for (name, shape, dtype), arg in zip(kernel._parameters, args):
+        bindings, spans = [], []
+        for (name, shape, dtype), arg in zip(kernel.params, args, strict=True):
             if not shape:
-                bindings[name] = mc2_runtime._scalar(arg, dtype), 0, None, arg
+                bindings.append((mc2_runtime._scalar(arg, dtype), 0, None, arg))
                 continue
             window = arg if isinstance(arg, BoundWindow) else None
             if window is not None and window not in self._windows:
@@ -269,41 +268,37 @@ class _BoundCommRuntime:
             if any(ptr < hi and lo < ptr + span for lo, hi in spans):
                 raise ValueError("Overlapping kernel arguments or signal cache lines")
             spans.append((ptr, ptr + span))
-            bindings[name] = ptr, nbytes, window, tensor
+            bindings.append((ptr, nbytes, window, tensor))
         regions = []
-        for i, name in enumerate(kernel.device_params):
-            ptr, nbytes, window, _ = bindings[name]
-            if i not in kernel.window_params:
-                continue
-            if i in kernel.registered_params and (window is None or not self._in_arena(ptr, nbytes)):
+        for i, binding in kernel.comm_plan.windows:
+            name = kernel.device_params[i]
+            ptr, nbytes, window, _ = bindings[binding.param]
+            if binding.registered and (window is None or not self._in_arena(ptr, nbytes)):
                 raise ValueError(f"{name}: CommRW requires a bound view in its registered arena")
             signal = window is not None and window._signal
-            if (i in kernel._signals and not signal) or (i in kernel._zeros and signal):
-                raise ValueError(f"{name}: incorrect signal binding")
+            binding.check_signal(name, signal)
             peers = ()
-            if name in kernel._remote:
-                if window is None or (i in kernel.mapped_params and not window._peers):
+            if binding.remote:
+                if window is None or (binding.mapped and not window._peers):
                     raise ValueError(f"{name}: UB_MEM requires a bound window with peer_ptrs")
                 # CTP uses its own base table plus the local view offset.
                 peers = window._peers or self._bases
             regions.append((i, ptr, nbytes, peers, signal))
         # Only the generated AIV host wrapper expects arguments in DSL order.
-        if isinstance(kernel, Mc2Kernel):
-            ordered = [bindings[name] for name in kernel.device_params]
+        if kernel.uses_mc2:
+            ordered = [bindings[i] for i in kernel.comm_plan.device_order]
             return tuple(v[0] for v in ordered), tuple(regions), tuple(v[3] for v in ordered)
-        return tuple(v[0] for v in bindings.values()), tuple(regions), ()
+        return tuple(v[0] for v in bindings), tuple(regions), ()
 
     def _mc2_session(self, kernel):
         window = bool(kernel.write_tasks)
-        if window and kernel.write_tasks != len(kernel.source.plan):
-            raise ValueError("Launch MC2 window writes separately from ordinary collectives")
         session = self._sessions.get(window)
         if session is None:
             if window:
                 raise ValueError("MC2 window writes require mc2_window=True")
             raise ValueError("Ordinary MC2 collectives require an explicit mc2 binding")
         engine = "ccu" if window else self._mc2.engine
-        if kernel.source.backend != "mc2_" + engine:
+        if kernel.comm_plan.launch.engine != engine:
             raise ValueError("MC2 kernel and group require the same engine")
         if kernel not in self._functions:
             session.validate(kernel.source)
@@ -400,7 +395,7 @@ class _BoundCommRuntime:
             ctp = "ub_ctp" in kernel.protocols
             if ctp and self._ctp_pending and self._ctp_stream != handle:
                 raise RuntimeError("Wait before sharing a CommRW queue across streams")
-            mc2 = isinstance(kernel, Mc2Kernel)
+            mc2 = kernel.uses_mc2
             if mc2:
                 check_rank_layout(kernel.source, ordered, self.rank, self.size)
                 session = self._mc2_session(kernel)

@@ -2,7 +2,6 @@
 
 import sys
 import weakref
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,8 +9,10 @@ import pytest
 
 import tilelang
 from tilelang.ascend import distributed as dist
-from tilelang.ascend.distributed import _aiv_runtime as aiv_runtime
 from tilelang.ascend.distributed import _runtime as runtime
+from tilelang.ascend.distributed._kernel import DistributedKernel
+from tilelang.ascend.distributed.codegen import DistributedSource
+from tilelang.ascend.transform.communication_plan import CommunicationPlan, Operand, Operation, Resource, resolve_launch
 from tilelang.testing import without_kernel_cache
 
 
@@ -105,19 +106,17 @@ def group(rank=1):
     return SimpleNamespace(rank=lambda: rank, size=lambda: 2)
 
 
-def kernel(native):
-    return aiv_runtime.AivCommKernel(
-        (2,),
-        2,
-        ("Y", "X"),
-        (1,),
-        native.invoke,
-        (("X", (8,), "float32"), ("Y", (8,), "float32")),
-        frozenset({"X"}),
-        False,
-        mapped_params=(1,),
-        registered_params=(),
-    )
+def kernel(native, *, mesh_shape=(2,), lanes=1, signal=False):
+    x = Operand(0, "source", remote=True)
+    ops = [Operation("pull", Resource("aiv", "window", "ub_mem"), (x,))]
+    ctp = Resource("aiv", "window", "ub_ctp")
+    if lanes > 1:
+        ops.append(Operation("read", ctp, (x, Operand(0, "destination"))))
+    if signal:
+        ops.append(Operation("wait_until", ctp, (Operand(1, "signal", remote=True),)))
+    plan = CommunicationPlan(("X", "Y"), (1, 0), tuple(ops), resolve_launch("aiv_comm"), lanes)
+    source = DistributedSource("", "test", plan, "aiv_comm", "dav-3510", 1 if signal else 2, mesh_shape)
+    return DistributedKernel(source, (("X", (8,), "float32"), ("Y", (8,), "uint64" if signal else "float32")), invoke=native.invoke)
 
 
 @pytest.fixture
@@ -172,11 +171,11 @@ def test_large_group_tables(native):
     ctx = dist.bind(group=group, commrw=comm)
     peers = tuple(base + 64 for base in bases)
     x = dist.bind_window(ctx, Tensor(peers[rank]), peer_ptrs=peers)
-    k = replace(kernel(native), mesh_shape=(size,), protocols=("ub_mem", "ub_ctp"), registered_params=(1,), lanes=2)
+    k = kernel(native, mesh_shape=(size,), lanes=2)
     dist.wait(k(x, Tensor(262144), ctx=ctx, stream=11))
-    dist.wait(replace(k, mesh_shape=(4, 8))(x, Tensor(262144), ctx=ctx, stream=11))
+    dist.wait(kernel(native, mesh_shape=(4, 8), lanes=2)(x, Tensor(262144), ctx=ctx, stream=11))
     with pytest.raises(ValueError, match="number of ranks"):
-        replace(k, mesh_shape=(4, 4))(x, Tensor(262144), ctx=ctx, stream=11)
+        kernel(native, mesh_shape=(4, 4), lanes=2)(x, Tensor(262144), ctx=ctx, stream=11)
     record, second = native.records
     assert record == second
     assert record[:2] == (rank, size)
@@ -228,16 +227,7 @@ def test_hybrid_addresses_and_channel_ownership(native):
     with pytest.raises(ValueError, match="uint64"):
         dist.bind_window(ctx, Tensor(1024), signal=True)
     signal = dist.bind_window(ctx, Tensor(1024, "uint64"), peer_ptrs=(4096, 1024), signal=True)
-    k = replace(
-        kernel(native),
-        blocks=1,
-        protocols=("ub_mem", "ub_ctp"),
-        window_params=(0, 1),
-        registered_params=(0,),
-        _signals=(0,),
-        _remote=frozenset({"X", "Y"}),
-        _parameters=(("X", (8,), "float32"), ("Y", (8,), "uint64")),
-    )
+    k = kernel(native, signal=True)
     with pytest.raises(ValueError, match="registered arena"):
         k(x, Tensor(8192, "uint64"), ctx=ctx, stream=3)
     with pytest.raises(ValueError, match="signal binding"):

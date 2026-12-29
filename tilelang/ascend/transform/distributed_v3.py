@@ -2,33 +2,56 @@
 
 from tvm import DataType, arith, ir, tirx
 
+from .communication_plan import Operand, Operation, Resource
 from .distributed import _COMM_CONTROL, _COMM_DATA, _MANUAL_SYNC_OPS, _name, _op_name
 
 # Window signals use UB_CTP without issuing work on a queue lane.
 _QUEUE_OPS = _COMM_DATA | _COMM_CONTROL
-_OP_PROTOCOL = {
-    "v3_pull": "ub_mem",
-    **dict.fromkeys(_QUEUE_OPS, "ub_ctp"),
-    "v3_wait": "ub_ctp",
-    "v3_read_signal": "ub_ctp",
+# (protocol, public operation name, region operands in IR argument order).
+# Only region/remote arguments participate. Inline scalar sources require no window.
+_OPS = {
+    "v3_pull": ("ub_mem", "pull", ("source",)),
+    "v3_read": ("ub_ctp", "read", ("source", "destination")),
+    "v3_write": ("ub_ctp", "write", ("destination", "source")),
+    "v3_write_notify": ("ub_ctp", "write", ("destination", "source", "signal")),
+    "v3_write_value": ("ub_ctp", "write", ("control",)),
+    "v3_wait": ("ub_ctp", "wait_until", ("signal",)),
+    "v3_read_signal": ("ub_ctp", "atomic_load", ("signal",)),
+    "v3_commit": ("ub_ctp", "commit", ()),
+    "v3_drain": ("ub_ctp", "drain", ()),
 }
 # Read/write operands are (workspace, lane, remote, local, mode, context).
 _MODE = 4
 # Drain operands are (workspace, lane, peer, reads, context).
 _DRAIN_READS = 3
-_PUBLIC = {"v3_write_notify": "write", "v3_write_value": "write", "v3_wait": "wait_until", "v3_read_signal": "atomic_load"}
 
 
 def aiv_protocol(name: str) -> str | None:
     """Resolve a normalized V3 operation for both kernel and parameter planning."""
     if not name.startswith("v3_"):
         return None
-    if name not in _OP_PROTOCOL:
+    if name not in _OPS:
         raise ValueError(f"Unknown V3 communication operation: {name}")
-    return _OP_PROTOCOL[name]
+    return _OPS[name][0]
 
 
-def _lane_count(kernel, analyzer):
+def describe_aiv_op(call, name, params):
+    """The enclosing operation selects the address space, the operand selects the role."""
+    protocol = aiv_protocol(name)
+    _, public, roles = _OPS[name]
+    regions = (arg for arg in call.args if _name(arg) in ("remote", "region"))
+    operands = []
+    for arg, role in zip(regions, roles, strict=True):
+        remote = _name(arg) == "remote"
+        region = arg.args[0] if remote else arg
+        if region.args[0] not in params:
+            raise ValueError("Mesh regions must use a kernel parameter")
+        zero = role == "control" and isinstance(call.args[3], tirx.IntImm) and int(call.args[3]) == 0
+        operands.append(Operand(params[region.args[0]], role, remote, zero))
+    return Operation(public, Resource("aiv", "window", protocol), tuple(operands))
+
+
+def _lane_count(kernel, analyzer, bindings):
     """Prove one issuer per SQ. Only 32 static bx values are possible.
 
     Specialize block predicates (including bx == 0 and bx < N). When
@@ -37,13 +60,6 @@ def _lane_count(kernel, analyzer):
     blocks = int(kernel.attrs["thread_extent"]["blockIdx.x"])
     if not 1 <= blocks <= 32:
         raise ValueError("CommRW supports 1 to 32 blocks")
-    bindings = []
-
-    def find_block(node):
-        if isinstance(node, tirx.AttrStmt) and node.attr_key == "thread_extent" and node.node.thread_tag == "blockIdx.x":
-            bindings.append(node.node.var)
-
-    tirx.stmt_functor.post_order_visit(kernel.body, find_block)
     if blocks > 1 and len(bindings) != 1:
         raise ValueError("Expected one CommRW block binding")
     lanes = 1
@@ -171,12 +187,12 @@ def _check_local_access(stmt, outstanding, analyzer):
     tirx.stmt_functor.pre_order_visit(stmt, visit)
 
 
-def prepare_aiv_comm(kernel):
-    required, verified, tails = set(), set(), set()
+def prepare_aiv_comm(kernel, sites, calls):
+    """Consume the shared scan only after the MC2 verifier has checked this same IR."""
+    required = {call for call in calls if _name(call) in _QUEUE_OPS}
+    verified, tails = set(), set()
     write_only_drains = set()
-    operations = []
     analyzer = arith.Analyzer()
-    protocols = set()
 
     def same_domain(a, b):
         def peer(op):
@@ -232,19 +248,8 @@ def prepare_aiv_comm(kernel):
         if submitted:
             raise ValueError("Missing CommRW drain before leaving this block")
 
-    def visit(node):
-        if isinstance(node, tirx.SeqStmt):
-            verify(node.seq)
-        elif isinstance(node, tirx.Call):
-            name = _name(node)
-            if name in _QUEUE_OPS:
-                required.add(node)
-            protocol = aiv_protocol(name)
-            if protocol is not None:
-                protocols.add(protocol)
-                operations.append(_PUBLIC.get(name, name[3:]))
-
-    tirx.stmt_functor.post_order_visit(kernel.body, visit)
+    for seq in sites.sequences:
+        verify(seq)
     if required != verified:
         raise ValueError("Unclosed CommRW batch, unmatched commit or missing drain")
 
@@ -259,7 +264,8 @@ def prepare_aiv_comm(kernel):
         args[index] = tirx.const(value, "int32")
         return tirx.Call(node.dtype, node.op, args, node.annotations, node.span)
 
-    body = tirx.stmt_functor.ir_transform(kernel.body, None, rewrite, ["tirx.Call"])
-    paths = tuple(path for path in ("ub_mem", "ub_ctp") if path in protocols)
-    lanes = _lane_count(kernel, analyzer) if required else 1
-    return kernel.with_body(body).with_attr("tl.distributed.v3", 1), paths, tuple(operations), lanes
+    lanes = _lane_count(kernel, analyzer, sites.block_vars) if required else 1
+    if tails or write_only_drains:
+        body = tirx.stmt_functor.ir_transform(kernel.body, None, rewrite, ["tirx.Call"])
+        kernel = kernel.with_body(body)
+    return kernel.with_attr("tl.distributed.v3", 1), lanes

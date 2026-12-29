@@ -9,6 +9,7 @@ from tvm_ffi import use_raw_stream
 
 from tilelang.ascend.distributed._kernel import build_distributed_kernel
 from tilelang.ascend.distributed.codegen import DistributedArtifact, DistributedSource
+from tilelang.ascend.transform.communication_plan import CommunicationPlan
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter
 
@@ -17,7 +18,9 @@ def restore_artifact(lib_path, device_source, params, context):
     """Restore static communication information without lowering or binding a rank."""
     data = json.loads(Path(lib_path).with_name("communication.json").read_text())
     text = device_source.text if device_source.text is not None else Path(device_source.path).read_text()
-    source = DistributedSource(source=text, **{k: tuple(v) if isinstance(v, list) else v for k, v in data.items()})
+    data["comm_plan"] = CommunicationPlan.from_dict(data["comm_plan"])
+    data["mesh_shape"] = tuple(data["mesh_shape"])
+    source = DistributedSource(source=text, **data)
     return DistributedArtifact(None, None, params, text, target=context.target, target_host=context.target_host, communication=source)
 
 

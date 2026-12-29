@@ -219,7 +219,7 @@ class JITKernel(Generic[_P, _T]):
         self.adapter = adapter
         self.torch_function = adapter.func
         source = getattr(self.artifact, "communication", None)
-        if source is not None and source.backend == "aiv_comm":
+        if source is not None and source.comm_plan.launch.adapter == "host":
             from tilelang.jit.adapter.distributed import bind_aiv_call
 
             self.torch_function = bind_aiv_call(self.prim_func, source, adapter, self.execution_backend)
@@ -374,8 +374,11 @@ class JITKernel(Generic[_P, _T]):
         if source is not None:
             from tilelang.jit.adapter.distributed import Mc2KernelAdapter, adapter_signature
 
-            if source.backend != "aiv_comm":
+            adapter = source.comm_plan.launch.adapter
+            if adapter == "mc2":
                 return create_adapter(Mc2KernelAdapter, func=tilelang_func, artifact=artifact)
+            if adapter != "host":
+                raise ValueError(f"Unsupported distributed launch adapter: {adapter}")
             tilelang_func, params = adapter_signature(tilelang_func, params)
 
         if execution_backend == "tvm_ffi":
